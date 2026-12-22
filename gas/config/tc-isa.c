@@ -678,6 +678,10 @@ emit (const struct isa_form *form, struct made *made, symbolS **labels)
 			   (bfd_reloc_code_real_type) (BFD_RELOC_UNUSED + 1
 						       + index));
 	  fix->fx_no_overflow = 1;
+	  /* The linker wants to know this of a symbol from elsewhere too.  */
+	  if (relocation >= 0 && isa_tables.relocations[relocation].is_thread
+	      && fix->fx_addsy != NULL)
+	    S_SET_THREAD_LOCAL (fix->fx_addsy);
 	}
       dwarf2_emit_insn (ISA_INSN_BYTES);
     }

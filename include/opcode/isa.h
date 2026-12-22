@@ -77,6 +77,8 @@ struct isa_relocation
   bool is_paired;		/* The symbol is the label of the instruction
 				   with the rest.  */
   bool is_got;
+  bool is_thread;		/* The distance of a thread-local variable from
+				   the start of them all.  */
 };
 
 /* A symbol in a field.  */

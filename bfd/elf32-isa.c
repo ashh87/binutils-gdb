@@ -497,7 +497,15 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 				  &bits);
 	  else
 	    {
-	      if (relocation->is_paired)
+	      if (relocation->is_thread)
+		{
+		  /* The thread pointer is at the start of the variables.  A
+		     program without them may name one that is weak.  */
+		  asection *tls = elf_hash_table (info)->tls_sec;
+		  if (tls != NULL)
+		    value -= tls->vma;
+		}
+	      else if (relocation->is_paired)
 		{
 		  /* The symbol is where the other part of the address is, and
 		     that is relative to there.  */
