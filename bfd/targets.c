@@ -1483,6 +1483,14 @@ find_target (const char *name)
     if (strcmp (name, (*target)->name) == 0)
       return *target;
 
+  /* Linker scripts of programs for a machine name its format as that of its
+     other tools: if the target is isa, by the name from its description.  */
+  if (bfd_default_vector[0] != NULL
+      && strcmp (bfd_default_vector[0]->name, "elf32-isa") == 0
+      && startswith (name, "elf32-little")
+      && bfd_scan_arch (name + strlen ("elf32-little")) != NULL)
+    return bfd_default_vector[0];
+
   /* If we couldn't match on the exact name, try matching on the
      configuration triplet.  FIXME: We should run the triplet through
      config.sub first, but that is hard.  */

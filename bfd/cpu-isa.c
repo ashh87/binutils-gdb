@@ -26,6 +26,15 @@
 #define ISA_TABLES_DATA
 #include "isa-tables.h"
 
+/* Linker scripts of programs for the machine name it.  */
+
+static bool
+isa_scan (const bfd_arch_info_type *info, const char *string)
+{
+  return (strcasecmp (string, ISA_ELF_NAME) == 0
+	  || bfd_default_scan (info, string));
+}
+
 const bfd_arch_info_type bfd_isa_arch =
 {
   32,				/* Bits in a word.  */
@@ -38,7 +47,7 @@ const bfd_arch_info_type bfd_isa_arch =
   2,				/* Section alignment power.  */
   true,				/* The default, and the only one.  */
   bfd_default_compatible,
-  bfd_default_scan,
+  isa_scan,
   bfd_arch_default_fill,
   NULL,
   0				/* Maximum offset of a reloc from the start of
