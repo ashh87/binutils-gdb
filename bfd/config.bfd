@@ -684,6 +684,10 @@ case "${targ}" in
     ;;
 #endif
 
+  isa-*-elf)
+    targ_defvec=isa_elf32_vec
+    ;;
+
   lm32-*-elf | lm32-*-rtems*)
     targ_defvec=lm32_elf32_vec
     targ_selvecs=lm32_elf32_fdpic_vec

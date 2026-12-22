@@ -120,6 +120,7 @@ ALL_MACHINES = \
 	cpu-ia64.lo \
 	cpu-iamcu.lo \
 	cpu-ip2k.lo \
+	cpu-isa.lo \
 	cpu-iq2000.lo \
 	cpu-kvx.lo \
 	cpu-lm32.lo \
@@ -203,6 +204,7 @@ ALL_MACHINES_CFILES = \
 	cpu-ia64.c \
 	cpu-iamcu.c \
 	cpu-ip2k.c \
+	cpu-isa.c \
 	cpu-iq2000.c \
 	cpu-kvx.c \
 	cpu-lm32.c \
@@ -316,6 +318,7 @@ BFD32_BACKENDS = \
 	elf32-hppa.lo \
 	elf32-i386.lo \
 	elf32-ip2k.lo \
+	elf32-isa.lo \
 	elf32-iq2000.lo \
 	elf32-lm32.lo \
 	elf32-m32c.lo \
@@ -451,6 +454,7 @@ BFD32_BACKENDS_CFILES = \
 	elf32-hppa.c \
 	elf32-i386.c \
 	elf32-ip2k.c \
+	elf32-isa.c \
 	elf32-iq2000.c \
 	elf32-lm32.c \
 	elf32-m32c.c \

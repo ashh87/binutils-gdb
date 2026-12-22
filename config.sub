@@ -1359,6 +1359,7 @@ case $cpu-$vendor in
 			| mmix \
 			| mn10200 \
 			| mn10300 \
+			| isa \
 			| moxie \
 			| msp430 \
 			| mt \

@@ -166,6 +166,7 @@ TARGET_CPU_CFILES = \
 	config/tc-i386.c \
 	config/tc-ip2k.c \
 	config/tc-iq2000.c \
+	config/tc-isa.c \
 	config/tc-kvx.c \
 	config/tc-lm32.c \
 	config/tc-loongarch.c \
@@ -241,6 +242,7 @@ TARGET_CPU_HFILES = \
 	config/tc-i386.h \
 	config/tc-ip2k.h \
 	config/tc-iq2000.h \
+	config/tc-isa.h \
 	config/tc-kvx.h \
 	config/tc-lm32.h \
 	config/tc-m32c.h \

@@ -445,6 +445,8 @@ ia64-*-aix*)		targ_emul=elf64_aix
 			;;
 ip2k-*-elf)		targ_emul=elf32ip2k
 			;;
+isa-*-elf)		targ_emul=elf32isa
+			;;
 iq2000-*-elf)		targ_emul=elf32iq2000
 			targ_extra_emuls="elf32iq10"
 			targ_extra_ofiles=ldelfgen.o

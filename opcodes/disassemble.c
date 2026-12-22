@@ -57,6 +57,7 @@
 #define ARCH_i386
 #define ARCH_ip2k
 #define ARCH_iq2000
+#define ARCH_isa
 #define ARCH_kvx
 #define ARCH_lm32
 #define ARCH_m32c
@@ -502,6 +503,11 @@ disassembler (enum bfd_architecture a,
       disassemble = print_insn_frv;
       break;
 #endif
+#ifdef ARCH_isa
+    case bfd_arch_isa:
+      disassemble = print_insn_isa;
+      break;
+#endif
 #ifdef ARCH_moxie
     case bfd_arch_moxie:
       disassemble = print_insn_moxie;
@@ -696,6 +702,12 @@ disassemble_init_for_target (struct disassemble_info * info)
 #endif
 #if defined (ARCH_powerpc) || defined (ARCH_rs6000)
       disassemble_init_powerpc (info);
+      info->created_styled_output = true;
+      break;
+#endif
+#ifdef ARCH_isa
+    case bfd_arch_isa:
+      info->symbol_is_valid = isa_symbol_is_valid;
       info->created_styled_output = true;
       break;
 #endif

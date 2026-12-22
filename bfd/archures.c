@@ -384,6 +384,7 @@ DESCRIPTION
 .#define bfd_mach_frvtomcat	499	{* fr500 prototype.  *}
 .#define bfd_mach_fr500		500
 .#define bfd_mach_fr550		550
+.  bfd_arch_isa,       {* An instruction set from a description.  *}
 .  bfd_arch_moxie,     {* The moxie processor.  *}
 .#define bfd_mach_moxie		1
 .  bfd_arch_ft32,      {* The ft32 processor.  *}
@@ -668,6 +669,7 @@ extern const bfd_arch_info_type bfd_iamcu_arch;
 extern const bfd_arch_info_type bfd_ia64_arch;
 extern const bfd_arch_info_type bfd_ip2k_arch;
 extern const bfd_arch_info_type bfd_iq2000_arch;
+extern const bfd_arch_info_type bfd_isa_arch;
 extern const bfd_arch_info_type bfd_kvx_arch;
 extern const bfd_arch_info_type bfd_lm32_arch;
 extern const bfd_arch_info_type bfd_loongarch_arch;
@@ -756,6 +758,7 @@ static const bfd_arch_info_type * const bfd_archures_list[] =
     &bfd_ia64_arch,
     &bfd_ip2k_arch,
     &bfd_iq2000_arch,
+    &bfd_isa_arch,
     &bfd_kvx_arch,
     &bfd_lm32_arch,
     &bfd_loongarch_arch,

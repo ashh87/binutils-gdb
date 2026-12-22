@@ -1,0 +1,892 @@
+/* Assemble an instruction set from a description.
+   Copyright (C) 2026 The authors of the HLS project.
+
+   This file is part of a modified GNU Binutils.
+
+   This program is free software; you can redistribute it and/or modify
+   it under the terms of the GNU General Public License as published by
+   the Free Software Foundation; either version 3 of the License, or
+   (at your option) any later version.
+
+   This program is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; see the file COPYING3.  If not see
+   <http://www.gnu.org/licenses/>.  */
+
+/* A statement is tried as each form of its mnemonic, in the order of the
+   description; the first that fits is what it means.  If none does, the
+   message is about the one that came furthest.  */
+
+#include "as.h"
+#include "safe-ctype.h"
+#include "subsegs.h"
+#include "dwarf2dbg.h"
+#include "dw2gencfi.h"
+#include "opcode/isa.h"
+
+const char comment_chars[] = "#";
+const char line_comment_chars[] = "#";
+const char line_separator_chars[] = ";";
+const char EXP_CHARS[] = "eE";
+const char FLT_CHARS[] = "rRsSfFdDxXpP";
+
+/* Registers by name; and for each mnemonic its first form.  Forms of the same
+   one are linked in their order.  */
+static htab_t registers, forms;
+static int *next_form;
+
+/*** Options.  ***/
+
+/* What compilers say about RISC-V is accepted: the description decides, and
+   nothing is ever relaxed.  */
+const char md_shortopts[] = "m:";
+enum { OPTION_IGNORED = OPTION_MD_BASE };
+const struct option md_longopts[] =
+{
+  {"fpic", no_argument, NULL, OPTION_IGNORED},
+  {"fno-pic", no_argument, NULL, OPTION_IGNORED},
+  {NULL, no_argument, NULL, 0}
+};
+const size_t md_longopts_size = sizeof (md_longopts);
+
+int
+md_parse_option (int c, const char *arg)
+{
+  if (c == OPTION_IGNORED)
+    return 1;
+  return (c == 'm'
+	  && (startswith (arg, "arch=") || startswith (arg, "abi=")
+	      || startswith (arg, "isa-spec=") || strcmp (arg, "relax") == 0
+	      || strcmp (arg, "no-relax") == 0));
+}
+
+void
+md_show_usage (FILE *stream)
+{
+  fprintf (stream, _("Instruction set: %s\n"), ISA_NAME);
+}
+
+/*** Tables.  ***/
+
+/* gas has .8byte, .4byte and the like; and no directive here.  */
+const pseudo_typeS md_pseudo_table[] = { {NULL, NULL, 0} };
+
+void
+isa_pop_insert (void)
+{
+  pseudo_typeS *table = XCNEWVEC (pseudo_typeS, isa_tables.ndirectives + 1);
+
+  for (unsigned i = 0; i < isa_tables.ndirectives; i++)
+    {
+      const struct isa_directive *directive = &isa_tables.directives[i];
+      pseudo_typeS *entry = &table[i];
+
+      entry->poc_name = directive->name + (directive->name[0] == '.');
+      switch (directive->kind)
+	{
+	case ISA_BYTE2:
+	  entry->poc_handler = cons;
+	  entry->poc_val = 2;
+	  break;
+	case ISA_BYTE4:
+	  entry->poc_handler = cons;
+	  entry->poc_val = 4;
+	  break;
+	case ISA_BYTE8:
+	  entry->poc_handler = cons;
+	  entry->poc_val = 8;
+	  break;
+	case ISA_ALIGN_POW2:
+	  entry->poc_handler = s_align_ptwo;
+	  break;
+	case ISA_IGNORE:
+	  entry->poc_handler = s_ignore;
+	  break;
+	}
+    }
+  pop_insert (table);
+}
+
+void
+md_begin (void)
+{
+  registers = str_htab_create ();
+  for (unsigned i = 0; i < isa_tables.nregisters; i++)
+    str_hash_insert (registers, isa_tables.registers[i].name,
+		     &isa_tables.registers[i], 1);
+
+  forms = str_htab_create ();
+  next_form = XNEWVEC (int, isa_tables.nforms);
+  for (int i = isa_tables.nforms - 1; i >= 0; i--)
+    {
+      const char *name = isa_tables.forms[i].mnemonic;
+      const struct isa_form *next = str_hash_find (forms, name);
+
+      next_form[i] = next == NULL ? -1 : next - isa_tables.forms;
+      str_hash_insert (forms, name, &isa_tables.forms[i], 1);
+    }
+
+  bfd_set_arch_mach (stdoutput, TARGET_ARCH, 0);
+  bfd_set_private_flags (stdoutput, ISA_ELF_FLAGS);
+}
+
+/*** Matching.  ***/
+
+/* What an operand turned out to be.  */
+struct given
+{
+  const char *at;		/* Its text.  */
+  const struct isa_register *reg;
+  bool is_number;
+  int64_t number;
+  int relocation;		/* `%name (expression)', or -1.  */
+  expressionS expression;	/* If it is no number.  */
+};
+
+struct failure
+{
+  const char *at;
+  char message[160];
+  bool is_short;		/* There is more text than the form has.  */
+};
+
+static bool ATTRIBUTE_PRINTF_3
+fail (struct failure *failure, const char *at, const char *format, ...)
+{
+  va_list args;
+
+  failure->at = at;
+  failure->is_short = false;
+  va_start (args, format);
+  vsnprintf (failure->message, sizeof (failure->message), format, args);
+  va_end (args);
+  return false;
+}
+
+static const char *
+skip_space (const char *s)
+{
+  while (ISSPACE (*s))
+    s++;
+  return s;
+}
+
+/* The word at S, which the caller frees, or NULL; and its end.  */
+
+static char *
+word_at (const char *s, const char **end)
+{
+  const char *p = s;
+
+  if (!is_name_beginner (*p))
+    return NULL;
+  while (is_part_of_name (*p))
+    p++;
+  *end = p;
+  return xmemdup0 (s, p - s);
+}
+
+static const struct isa_register *
+register_at (const char *s, const char **end)
+{
+  char *word = word_at (s, end);
+  const struct isa_register *found;
+
+  if (word == NULL)
+    return NULL;
+  found = str_hash_find (registers, word);
+  free (word);
+  return found;
+}
+
+/* A machine with 32-bit addresses reads 0xffffffff as -1 where a signed number
+   is wanted.  */
+
+static int64_t
+wrapped (int64_t value)
+{
+  if (value >= (int64_t) 1 << 31 && value < (int64_t) 1 << 32)
+    value -= (int64_t) 1 << 32;
+  return value;
+}
+
+static bool
+out_of_range (struct failure *failure, const char *at,
+	      const struct isa_number *number)
+{
+  unsigned width = isa_tables.fields[number->field].width;
+  int64_t scale = (int64_t) 1 << number->shift;
+  int64_t low = number->is_signed ? -((int64_t) 1 << (width - 1)) : 0;
+  int64_t high = ((int64_t) 1 << (width - number->is_signed)) - 1;
+
+  if (number->shift)
+    return fail (failure, at,
+		 _("expected a multiple of %" PRId64 " in %" PRId64
+		   "..%" PRId64), scale, low * scale, high * scale);
+  return fail (failure, at, _("expected a number in %" PRId64 "..%" PRId64),
+	       low, high);
+}
+
+static bool
+number_fits (const struct isa_number *number, int64_t value, uint64_t *bits)
+{
+  return isa_fits (number->field, number->shift, number->is_signed, value,
+		   bits);
+}
+
+/* The fixup that puts a symbol into NUMBER, or -1.  */
+
+static int
+find_fixup (const struct isa_number *number, int relocation)
+{
+  for (unsigned i = 0; i < isa_tables.nfixups; i++)
+    {
+      const struct isa_fixup *fixup = &isa_tables.fixups[i];
+
+      if (fixup->field == number->field && fixup->relocation == relocation
+	  && (relocation >= 0
+	      || (number->is_relative && fixup->shift == number->shift)))
+	return i;
+    }
+  return -1;
+}
+
+/* An operand is a distance to an address, as of a jump.  Then the name of a
+   register may be that of a symbol: `call t1', if t1 is a function.  Not where
+   any symbol is right: `li a0, a1' would load the address of an a1 that nobody
+   meant.  */
+
+static bool
+takes_address (const struct isa_form *form, unsigned operand)
+{
+  for (unsigned s = 0; s < form->nsteps; s++)
+    {
+      const struct isa_step *step = &form->steps[s];
+      const struct isa_place *places
+	= isa_tables.instructions[step->instruction].places;
+
+      for (unsigned i = 0; i < step->narguments; i++)
+	{
+	  const struct isa_argument *argument = &step->arguments[i];
+
+	  if (places[i].number < 0 || argument->is_label
+	      || argument->parameter != operand)
+	    continue;
+	  if (argument->kind == ISA_PARAMETER
+	      && isa_tables.numbers[places[i].number].is_relative)
+	    return true;
+	  if (argument->kind == ISA_RELOCATED
+	      && (isa_tables.relocations[argument->relocation].is_relative
+		  || isa_tables.relocations[argument->relocation].is_got))
+	    return true;
+	}
+    }
+  return false;
+}
+
+/* An expression at S, into TO.  */
+
+static bool
+parse_expression (const char *s, const char **end, struct given *to,
+		  struct failure *failure)
+{
+  char *saved = input_line_pointer;
+  expressionS *e = &to->expression;
+
+  input_line_pointer = (char *) s;
+  expression (e);
+  resolve_register (e);
+  *end = input_line_pointer;
+  input_line_pointer = saved;
+
+  if (e->X_op == O_symbol || e->X_op == O_subtract || e->X_op == O_add
+      || e->X_op == O_uminus)
+    resolve_expression (e);
+  switch (e->X_op)
+    {
+    case O_illegal:
+    case O_absent:
+    case O_register:
+      return fail (failure, s, _("expected a number"));
+    case O_big:
+      return fail (failure, s, _("this number is too large"));
+    case O_constant:
+      to->is_number = true;
+      to->number = e->X_add_number;
+      break;
+    default:
+      break;
+    }
+  return true;
+}
+
+static bool
+parse_number (const struct isa_form *form, unsigned index, const char *s,
+	      const char **end, struct given *to, struct failure *failure)
+{
+  const struct isa_operand *operand = &form->operands[index];
+  const char *after = s;
+  char *word = word_at (s, &after);
+  bool is_register = false, is_name = false;
+
+  if (word != NULL)
+    {
+      const char *next = skip_space (after);
+
+      if (*next == ',' || *next == '(' || *next == ')'
+	  || is_end_of_stmt (*next))
+	for (unsigned i = 0; i < operand->nnames && !is_name; i++)
+	  if (strcmp (operand->names[i].name, word) == 0)
+	    {
+	      is_name = true;
+	      to->is_number = true;
+	      to->number = operand->names[i].value;
+	      *end = after;
+	    }
+      is_register = str_hash_find (registers, word) != NULL;
+      free (word);
+    }
+
+  if (is_name)
+    ;
+  else if (is_register && !takes_address (form, index))
+    return fail (failure, s, _("expected a number"));
+  else if (*s == '%')
+    {
+      const char *open;
+
+      word = word_at (s + 1, &after);
+      for (unsigned i = 0; word != NULL && i < isa_tables.nrelocations; i++)
+	if (strcmp (isa_tables.relocations[i].name, word) == 0)
+	  to->relocation = i;
+      free (word);
+      if (to->relocation < 0)
+	return fail (failure, s, _("there is no relocation of this name"));
+      open = skip_space (after);
+      if (*open != '(')
+	return fail (failure, open, _("expected '('"));
+      if (!parse_expression (open + 1, end, to, failure))
+	return false;
+      *end = skip_space (*end);
+      if (**end != ')')
+	return fail (failure, *end, _("expected ')'"));
+      ++*end;
+      /* Now it is what the relocation makes of the number.  */
+      if (to->is_number)
+	{
+	  to->is_number = false;
+	  to->expression.X_op = O_constant;
+	}
+      return operand->nnames == 0
+	     || fail (failure, s,
+		      _("this is no name or number that fits here"));
+    }
+  else if (is_end_of_stmt (*s) || *s == ',' || *s == ')')
+    return fail (failure, s, _("expected a number"));
+  else if (!parse_expression (s, end, to, failure))
+    return false;
+
+  if (!to->is_number)
+    return operand->nnames == 0
+	   || fail (failure, s, _("this is no name or number that fits here"));
+
+  if (operand->number >= 0)
+    {
+      const struct isa_number *number = &isa_tables.numbers[operand->number];
+      uint64_t bits;
+
+      if (number->is_signed)
+	to->number = wrapped (to->number);
+      if (!number_fits (number, to->number, &bits))
+	return out_of_range (failure, s, number);
+    }
+  else if (operand->width < 64)
+    {
+      /* Signed, unsigned, or neither: then both are fine.  */
+      int64_t half = (int64_t) 1 << (operand->width - 1);
+
+      if (operand->is_signed)
+	to->number = wrapped (to->number);
+      if (!((!operand->is_unsigned
+	     && to->number >= -half && to->number < half)
+	    || (!operand->is_signed
+		&& (uint64_t) to->number <= (uint64_t) (half - 1) * 2 + 1)))
+	return fail (failure, s, _("this number does not fit %u bits"),
+		     operand->width);
+    }
+  return true;
+}
+
+/* If the operands at S are those of FORM, what they are.  */
+
+static bool
+match (const struct isa_form *form, const char *s, struct given *given,
+       struct failure *failure)
+{
+  s = skip_space (s);
+  for (unsigned i = 0; i < form->noperands; i++)
+    {
+      memset (&given[i], 0, sizeof (given[i]));
+      given[i].relocation = -1;
+    }
+
+  for (unsigned p = 0; p < form->npieces; p++)
+    {
+      const struct isa_piece *piece = &form->pieces[p];
+      const struct isa_operand *operand;
+      struct given *to;
+      const char *end;
+
+      s = skip_space (s);
+      if (piece->operand < 0)
+	{
+	  for (const char *text = piece->text; *text; text++)
+	    {
+	      if (ISSPACE (*text))
+		continue;
+	      s = skip_space (s);
+	      if (*s != *text)
+		return fail (failure, s, _("expected '%s'"), text);
+	      s++;
+	    }
+	  continue;
+	}
+
+      operand = &form->operands[piece->operand];
+      to = &given[piece->operand];
+      to->at = s;
+      if (operand->file >= 0)
+	{
+	  to->reg = register_at (s, &end);
+	  if (to->reg == NULL || to->reg->file != operand->file)
+	    return fail (failure, s, _("expected a register"));
+	  s = end;
+	  continue;
+	}
+      if (*s == '(' && register_at (skip_space (s + 1), &end) != NULL)
+	{
+	  to->is_number = true;	/* `lw a0, (a1)'.  */
+	  continue;
+	}
+      if (!parse_number (form, piece->operand, s, &end, to, failure))
+	return false;
+      s = end;
+    }
+
+  s = skip_space (s);
+  if (!is_end_of_stmt (*s))
+    {
+      fail (failure, s, _("nothing more is expected here"));
+      failure->is_short = true;
+      return false;
+    }
+
+  if (form->fits)
+    {
+      uint64_t *values = XCNEWVEC (uint64_t, form->noperands + 1);
+      bool ok = true;
+
+      for (unsigned i = 0; i < form->noperands && ok; i++)
+	{
+	  if (form->operands[i].file >= 0)
+	    values[i] = given[i].reg->index;
+	  else if (given[i].is_number)
+	    values[i] = (uint64_t) given[i].number
+			& (~0ull >> (64 - form->operands[i].width));
+	  else if (form->reads >> i & 1)
+	    ok = fail (failure, s, _("expected a constant"));
+	}
+      if (ok && !form->fits (values))
+	ok = fail (failure, s, _("these operands do not fit together"));
+      free (values);
+      return ok;
+    }
+  return true;
+}
+
+/*** Making instructions.  ***/
+
+struct pending_fix
+{
+  int fixup;
+  expressionS expression;
+};
+struct made
+{
+  uint64_t word;
+  struct pending_fix fixes[8];
+  unsigned nfixes;
+};
+
+static void
+add_fix (struct made *made, int fixup, const expressionS *e)
+{
+  gas_assert (made->nfixes < ARRAY_SIZE (made->fixes));
+  made->fixes[made->nfixes].fixup = fixup;
+  made->fixes[made->nfixes].expression = *e;
+  made->nfixes++;
+}
+
+/* One operand of an instruction, into its word or as a fixup.  */
+
+static bool
+place (const struct isa_place *where, const struct isa_argument *argument,
+       const struct given *given, symbolS **labels, struct made *made,
+       struct failure *failure)
+{
+  const struct given *from = &given[argument->parameter];
+  const char *at = from->at;
+  const struct isa_number *number;
+  int relocation = argument->relocation, fixup;
+  int64_t value = argument->value;
+  uint64_t bits = 0;
+  expressionS label;
+  const expressionS *e = &from->expression;
+
+  if (where->number < 0)
+    {
+      bits = argument->kind == ISA_CONSTANT ? argument->value
+					    : from->reg->index;
+      made->word = isa_insert (where->field, made->word, bits);
+      return true;
+    }
+  number = &isa_tables.numbers[where->number];
+
+  switch (argument->kind)
+    {
+    case ISA_CONSTANT:
+      if (!number_fits (number, value, &bits))
+	abort ();
+      break;
+
+    case ISA_FIELD:
+      if (!from->is_number)
+	return fail (failure, at, _("expected a constant"));
+      bits = ((uint64_t) from->number >> argument->low
+	      & (~0ull >> (64 - isa_tables.fields[number->field].width)));
+      break;
+
+    case ISA_PARAMETER:
+      relocation = from->relocation;
+      if (from->is_number)
+	{
+	  value = number->is_signed ? wrapped (from->number) : from->number;
+	  if (!number_fits (number, value, &bits))
+	    return out_of_range (failure, at, number);
+	  break;
+	}
+      if (relocation >= 0 && e->X_op == O_constant
+	  && !isa_tables.relocations[relocation].is_relative
+	  && !isa_tables.relocations[relocation].is_got)
+	{
+	  bits = isa_tables.relocations[relocation].compute (e->X_add_number);
+	  break;
+	}
+      fixup = find_fixup (number, relocation);
+      if (fixup < 0)
+	return (relocation < 0 ? out_of_range (failure, at, number)
+		: fail (failure, at, _("%%%s cannot be used here"),
+			isa_tables.relocations[relocation].name));
+      add_fix (made, fixup, e);
+      break;
+
+    case ISA_RELOCATED:
+      if (argument->is_label)
+	{
+	  memset (&label, 0, sizeof (label));
+	  label.X_op = O_symbol;
+	  label.X_add_symbol = labels[argument->value];
+	  e = &label;
+	}
+      else if (from->relocation >= 0)
+	return fail (failure, at, _("expected a symbol or a number"));
+      else if (from->is_number
+	       && !isa_tables.relocations[relocation].is_relative
+	       && !isa_tables.relocations[relocation].is_got)
+	{
+	  bits = isa_tables.relocations[relocation].compute (from->number);
+	  break;
+	}
+      fixup = find_fixup (number, relocation);
+      if (fixup < 0)
+	return fail (failure, at, _("expected a constant: object files have no"
+				    " relocation for this"));
+      add_fix (made, fixup, e);
+      break;
+    }
+  made->word = isa_insert (number->field, made->word, bits);
+  return true;
+}
+
+static bool
+build (const struct isa_form *form, const struct given *given,
+       symbolS **labels, struct made *made, struct failure *failure)
+{
+  for (unsigned s = 0; s < form->nsteps; s++)
+    {
+      const struct isa_step *step = &form->steps[s];
+      const struct isa_instruction *insn
+	= &isa_tables.instructions[step->instruction];
+
+      made[s].word = insn->match | step->extra;
+      made[s].nfixes = 0;
+      for (unsigned i = 0; i < step->narguments; i++)
+	if (!place (&insn->places[i], &step->arguments[i], given, labels,
+		    &made[s], failure))
+	  return false;
+    }
+  return true;
+}
+
+static void
+emit (const struct isa_form *form, struct made *made, symbolS **labels)
+{
+  record_alignment (now_seg, ffs (ISA_INSN_BYTES) - 1);
+  for (unsigned s = 0; s < form->nsteps; s++)
+    {
+      const struct isa_instruction *insn
+	= &isa_tables.instructions[form->steps[s].instruction];
+      char *where;
+
+      frag_grow (ISA_INSN_BYTES);
+      if (labels[s] != NULL)
+	{
+	  symbol_set_frag (labels[s], frag_now);
+	  S_SET_SEGMENT (labels[s], now_seg);
+	  S_SET_VALUE (labels[s], frag_now_fix ());
+	}
+      where = frag_more (ISA_INSN_BYTES);
+      md_number_to_chars (where, made[s].word, ISA_INSN_BYTES);
+      if (insn->legal && !insn->legal (made[s].word))
+	as_warn (_("this is an illegal instruction: its operands do not meet"
+		   " what the description requires"));
+      for (unsigned i = 0; i < made[s].nfixes; i++)
+	{
+	  int index = made[s].fixes[i].fixup;
+	  int relocation = isa_tables.fixups[index].relocation;
+	  /* The distance of a paired relocation is not from here.  */
+	  bool pcrel = (relocation < 0
+			|| (isa_tables.relocations[relocation].is_relative
+			    && !isa_tables.relocations[relocation].is_paired));
+	  fixS *fix
+	    = fix_new_exp (frag_now, where - frag_now->fr_literal,
+			   ISA_INSN_BYTES, &made[s].fixes[i].expression, pcrel,
+			   (bfd_reloc_code_real_type) (BFD_RELOC_UNUSED + 1
+						       + index));
+	  fix->fx_no_overflow = 1;
+	}
+      dwarf2_emit_insn (ISA_INSN_BYTES);
+    }
+}
+
+void
+md_assemble (char *text)
+{
+  char *end = text, *name;
+  const struct isa_form *form;
+  struct failure best;
+
+  while (*end && !ISSPACE (*end))
+    end++;
+  name = xmemdup0 (text, end - text);
+  for (char *p = name; *p; p++)
+    *p = TOLOWER (*p);
+  form = str_hash_find (forms, name);
+  if (form == NULL)
+    {
+      as_bad (_("there is no instruction of this name: `%s'"), name);
+      free (name);
+      return;
+    }
+  free (name);
+
+  best.at = NULL;
+  for (int i = form - isa_tables.forms; i >= 0; i = next_form[i])
+    {
+      struct given *given;
+      struct failure failure;
+      bool ok;
+
+      form = &isa_tables.forms[i];
+      given = XNEWVEC (struct given, form->noperands + 1);
+      ok = match (form, end, given, &failure);
+      if (ok)
+	{
+	  symbolS **labels = XCNEWVEC (symbolS *, form->nsteps);
+	  struct made *made = XNEWVEC (struct made, form->nsteps);
+
+	  for (unsigned s = 0; s < form->nsteps; s++)
+	    for (unsigned a = 0; a < form->steps[s].narguments; a++)
+	      {
+		const struct isa_argument *argument
+		  = &form->steps[s].arguments[a];
+		if (argument->is_label && labels[argument->value] == NULL)
+		  labels[argument->value]
+		    = symbol_make (FAKE_LABEL_NAME);
+	      }
+	  ok = build (form, given, labels, made, &failure);
+	  if (ok)
+	    emit (form, made, labels);
+	  free (labels);
+	  free (made);
+	}
+      free (given);
+      if (ok)
+	return;
+      /* The later form is the more general one.  */
+      if (best.at == NULL || failure.at > best.at
+	  || (failure.at == best.at && !failure.is_short))
+	best = failure;
+    }
+  as_bad ("%s: `%s'", best.message, text);
+}
+
+/*** Fixups.  ***/
+
+static const struct isa_fixup *
+fixup_of (const fixS *fix)
+{
+  return (fix->fx_r_type > BFD_RELOC_UNUSED
+	  ? &isa_tables.fixups[fix->fx_r_type - BFD_RELOC_UNUSED - 1] : NULL);
+}
+
+int
+isa_force_relocation (fixS *fix)
+{
+  const struct isa_fixup *fixup = fixup_of (fix);
+
+  return ((fixup != NULL && fixup->relocation >= 0)
+	  || generic_force_reloc (fix));
+}
+
+long
+md_pcrel_from (fixS *fix)
+{
+  return fix->fx_frag->fr_address + fix->fx_where;
+}
+
+void
+md_apply_fix (fixS *fix, valueT *value, segT seg ATTRIBUTE_UNUSED)
+{
+  const struct isa_fixup *fixup = fixup_of (fix);
+  char *where = fix->fx_frag->fr_literal + fix->fx_where;
+
+  if (fix->fx_addsy == NULL && !fix->fx_pcrel
+      && (fixup == NULL || fixup->relocation < 0))
+    fix->fx_done = 1;
+  if (!fix->fx_done)
+    return;
+  if (fixup == NULL)
+    {
+      md_number_to_chars (where, *value, fix->fx_size);
+      return;
+    }
+
+  uint64_t bits;
+  if (!isa_fits (fixup->field, fixup->shift, fixup->is_signed,
+		 (offsetT) *value, &bits))
+    as_bad_where (fix->fx_file, fix->fx_line,
+		  *value & (((valueT) 1 << fixup->shift) - 1)
+		  ? _("this target is not aligned")
+		  : _("this target is too far away"));
+  else
+    md_number_to_chars (where,
+			isa_insert (fixup->field,
+				    bfd_get_bits (where, 8 * ISA_INSN_BYTES,
+						  false),
+				    bits),
+			ISA_INSN_BYTES);
+}
+
+arelent *
+tc_gen_reloc (asection *section ATTRIBUTE_UNUSED, fixS *fix)
+{
+  bfd_reloc_code_real_type code = fix->fx_r_type;
+  arelent *rel;
+
+  if (fix->fx_pcrel)
+    switch (code)
+      {
+      case BFD_RELOC_8:
+	code = BFD_RELOC_8_PCREL;
+	break;
+      case BFD_RELOC_16:
+	code = BFD_RELOC_16_PCREL;
+	break;
+      case BFD_RELOC_32:
+	code = BFD_RELOC_32_PCREL;
+	break;
+      case BFD_RELOC_64:
+	code = BFD_RELOC_64_PCREL;
+	break;
+      default:
+	break;
+      }
+  rel = notes_alloc (sizeof (arelent));
+  rel->howto = bfd_reloc_type_lookup (stdoutput, code);
+  if (rel->howto == NULL)
+    {
+      as_bad_where (fix->fx_file, fix->fx_line,
+		    _("an object file has no relocation for this symbol"
+		      " here"));
+      return NULL;
+    }
+  rel->sym_ptr_ptr = notes_alloc (sizeof (asymbol *));
+  *rel->sym_ptr_ptr = symbol_get_bfdsym (fix->fx_addsy);
+  rel->address = fix->fx_frag->fr_address + fix->fx_where;
+  rel->addend = fix->fx_offset;
+  return rel;
+}
+
+/*** The rest.  ***/
+
+const char *
+md_atof (int type, char *to, int *size)
+{
+  return ieee_md_atof (type, to, size, false);
+}
+
+/* Zeros up to the first whole instruction, where there is nothing to run; then
+   what `nop' stands for.  */
+
+void
+isa_handle_align (fragS *frag)
+{
+  addressT count;
+  unsigned odd;
+  char *where;
+
+  if (frag->fr_type != rs_align_code)
+    return;
+  count = frag->fr_next->fr_address - frag->fr_address - frag->fr_fix;
+  odd = count % ISA_INSN_BYTES;
+  where = frag->fr_literal + frag->fr_fix;
+  memset (where, 0, odd);
+  md_number_to_chars (where + odd, ISA_NOP, ISA_INSN_BYTES);
+  if (!ISA_HAVE_NOP && count > odd)
+    as_bad_where (frag->fr_file, frag->fr_line,
+		  _("the description has no `nop' for this gap"));
+  frag->fr_fix += odd;
+  frag->fr_var = ISA_INSN_BYTES;
+}
+
+#if ISA_STACK_POINTER >= 0
+void
+isa_cfi_frame_initial_instructions (void)
+{
+  cfi_add_CFA_def_cfa_register (ISA_STACK_POINTER);
+}
+
+int
+isa_regname_to_dw2regnum (char *name)
+{
+  const struct isa_register *reg = str_hash_find (registers, name);
+
+  return reg == NULL ? -1 : (int) (isa_tables.files[reg->file].dwarf
+				   + reg->index);
+}
+#endif

@@ -161,6 +161,7 @@ TARGET32_LIBOPCODES_CFILES = \
 	ip2k-dis.c \
 	ip2k-ibld.c \
 	ip2k-opc.c \
+	isa-dis.c \
 	iq2000-asm.c \
 	iq2000-desc.c \
 	iq2000-dis.c \
