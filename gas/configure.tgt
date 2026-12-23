@@ -338,6 +338,7 @@ case ${generic_target} in
   mn10300-*-*)				fmt=elf ;;
 
   isa-*-elf)				fmt=elf ;;
+  isa-*-linux*)				fmt=elf em=linux ;;
 
   moxie-*-uclinux)			fmt=elf em=linux ;;
   moxie-*-moxiebox*)                    fmt=elf endian=little ;;

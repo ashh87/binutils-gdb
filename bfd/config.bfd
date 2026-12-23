@@ -684,7 +684,7 @@ case "${targ}" in
     ;;
 #endif
 
-  isa-*-elf)
+  isa-*-elf | isa-*-linux*)
     targ_defvec=isa_elf32_vec
     ;;
 

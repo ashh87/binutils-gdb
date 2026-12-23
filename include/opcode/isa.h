@@ -98,6 +98,10 @@ struct isa_data_relocation
   unsigned bits;
   bool is_relative;		/* The distance to a symbol.  */
   int elf_type;
+  /* For what loads a file: an address in it, as it is anywhere; and the distance
+     of a thread-local variable from the thread pointer.  */
+  bool is_loaded;
+  bool is_thread;
 };
 
 enum isa_directive_kind

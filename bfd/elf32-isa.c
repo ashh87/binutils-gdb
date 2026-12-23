@@ -141,7 +141,9 @@ isa_reloc_type_lookup (bfd *abfd ATTRIBUTE_UNUSED,
     }
   for (unsigned i = 0; i < isa_tables.ndata_relocations; i++)
     if (isa_tables.data_relocations[i].bits == bits
-	&& isa_tables.data_relocations[i].is_relative == is_relative)
+	&& isa_tables.data_relocations[i].is_relative == is_relative
+	&& !isa_tables.data_relocations[i].is_loaded
+	&& !isa_tables.data_relocations[i].is_thread)
       return isa_howto (isa_tables.data_relocations[i].elf_type);
   return NULL;
 }
@@ -189,17 +191,95 @@ isa_relocation_of (unsigned type)
   return &isa_tables.relocations[isa_tables.fixups[fixup].relocation];
 }
 
-/* The global offset table: addresses that code loads instead of making them.
-   A symbol's entry is counted here, placed below, and written when a
-   relocation first needs it; the lowest bit of its offset says that it is.  */
+/* The program that loads others, unless the compiler names one.  */
+#define ISA_INTERPRETER "/lib/ld.so.1"
+
+/* The number of what a loader does to 32 bits of data, or 0: put a symbol's address
+   there, that of a place in this file, or the distance of a variable from the
+   thread pointer.  */
+
+enum isa_dynamic { ISA_SYMBOL, ISA_LOADED, ISA_THREAD };
+
+static unsigned
+isa_dynamic_type (enum isa_dynamic what)
+{
+  for (unsigned i = 0; i < isa_tables.ndata_relocations; i++)
+    {
+      const struct isa_data_relocation *data = &isa_tables.data_relocations[i];
+      if (data->bits == 32 && !data->is_relative
+	  && data->is_loaded == (what == ISA_LOADED)
+	  && data->is_thread == (what == ISA_THREAD))
+	return data->elf_type;
+    }
+  return 0;
+}
+
+/* Is TYPE an address in data?  */
 
 static bool
-isa_check_relocs (bfd *abfd, struct bfd_link_info *info,
-		  asection *sec ATTRIBUTE_UNUSED,
+isa_is_address (unsigned type)
+{
+  return type != 0 && type == isa_dynamic_type (ISA_SYMBOL);
+}
+
+/* Is the address of H only known when the program is loaded?  */
+
+static bool
+isa_is_elsewhere (struct bfd_link_info *info, struct elf_link_hash_entry *h)
+{
+  return (h != NULL && h->dynindx != -1
+	  && elf_hash_table (info)->dynamic_sections_created
+	  && !SYMBOL_REFERENCES_LOCAL (info, h));
+}
+
+/* Is it nothing, and stays so?  */
+
+static bool
+isa_is_missing (struct bfd_link_info *info, struct elf_link_hash_entry *h)
+{
+  return (h != NULL && h->root.type == bfd_link_hash_undefweak
+	  && !isa_is_elsewhere (info, h));
+}
+
+/* Is the address of H, or of a local symbol if that is null, another wherever the
+   file is loaded?  */
+
+static bool
+isa_moves (struct bfd_link_info *info, struct elf_link_hash_entry *h)
+{
+  return (bfd_link_pic (info) && !isa_is_missing (info, h)
+	  && (h == NULL || !bfd_is_abs_symbol (&h->root)));
+}
+
+/* Has the entry of H, or of a local symbol, to wait for the loader?  Not the
+   distance of a variable that a program has itself: its place is known.  */
+
+static bool
+isa_entry_waits (struct bfd_link_info *info, struct elf_link_hash_entry *h,
+		 bool is_thread)
+{
+  if (isa_is_elsewhere (info, h))
+    return true;
+  return (is_thread ? bfd_link_dll (info) && !isa_is_missing (info, h)
+	  : isa_moves (info, h));
+}
+
+/* The global offset table: addresses that code loads instead of making them, and
+   distances of thread-local variables.  A symbol's entry is counted here, placed
+   below, and written when a relocation first needs it; the lowest bit of its
+   offset says that it is.
+
+   Code for any address has all that is in other files there, functions too.  So
+   nothing else has to be made for them: no stubs that jump, and no copies of
+   variables.  */
+
+static bool
+isa_check_relocs (bfd *abfd, struct bfd_link_info *info, asection *sec,
 		  const Elf_Internal_Rela *relocs)
 {
   Elf_Internal_Shdr *symtab_hdr = &elf_symtab_hdr (abfd);
   struct elf_link_hash_table *htab = elf_hash_table (info);
+  asection *sreloc = NULL;
 
   if (bfd_link_relocatable (info))
     return true;
@@ -208,31 +288,81 @@ isa_check_relocs (bfd *abfd, struct bfd_link_info *info,
        rel < relocs + sec->reloc_count; rel++)
     {
       unsigned long symndx = ELF32_R_SYM (rel->r_info);
-      const struct isa_relocation *relocation
-	= isa_relocation_of (ELF32_R_TYPE (rel->r_info));
+      unsigned type = ELF32_R_TYPE (rel->r_info);
+      const struct isa_relocation *relocation = isa_relocation_of (type);
+      struct elf_link_hash_entry *h = NULL;
+      bool is_got = relocation != NULL && relocation->is_got;
 
-      if (relocation == NULL || !relocation->is_got)
-	continue;
-      if (htab->dynobj == NULL)
-	htab->dynobj = abfd;
-      if (htab->sgot == NULL
-	  && !_bfd_elf_create_got_section (htab->dynobj, info))
-	return false;
       if (symndx >= symtab_hdr->sh_info)
 	{
-	  struct elf_link_hash_entry *h
-	    = elf_sym_hashes (abfd)[symndx - symtab_hdr->sh_info];
-
+	  h = elf_sym_hashes (abfd)[symndx - symtab_hdr->sh_info];
 	  while (h->root.type == bfd_link_hash_indirect
 		 || h->root.type == bfd_link_hash_warning)
 	    h = (struct elf_link_hash_entry *) h->root.u.i.link;
+	}
+      if (htab->dynobj == NULL && (is_got || isa_is_address (type)))
+	htab->dynobj = abfd;
+
+      if (isa_is_address (type) && (sec->flags & SEC_ALLOC) != 0
+	  && (bfd_link_pic (info) || h != NULL))
+	{
+	  struct elf_dyn_relocs *p, **head;
+
+	  /* The loader has to put it there, maybe.  */
+	  if (sreloc == NULL)
+	    {
+	      sreloc = _bfd_elf_make_dynamic_reloc_section
+		(sec, htab->dynobj, 2, abfd, true);
+	      if (sreloc == NULL)
+		return false;
+	    }
+	  if (h != NULL)
+	    head = &h->dyn_relocs;
+	  else
+	    {
+	      Elf_Internal_Sym *isym
+		= bfd_sym_from_r_symndx (&htab->sym_cache, abfd, symndx);
+	      asection *from;
+	      if (isym == NULL)
+		return false;
+	      from = bfd_section_from_elf_index (abfd, isym->st_shndx);
+	      if (from == NULL)
+		from = sec;
+	      head = ((struct elf_dyn_relocs **)
+		      &elf_section_data (from)->local_dynrel);
+	    }
+	  p = *head;
+	  if (p == NULL || p->sec != sec)
+	    {
+	      p = bfd_alloc (htab->dynobj, sizeof (*p));
+	      if (p == NULL)
+		return false;
+	      p->next = *head;
+	      p->sec = sec;
+	      p->count = 0;
+	      p->pc_count = 0;
+	      *head = p;
+	    }
+	  p->count++;
+	}
+
+      if (!is_got)
+	continue;
+      if (htab->sgot == NULL
+	  && !_bfd_elf_create_got_section (htab->dynobj, info))
+	return false;
+      if (relocation->is_thread && bfd_link_dll (info))
+	info->flags |= DF_STATIC_TLS;
+      if (h != NULL)
+	{
 	  h->got.refcount += 1;
 	  continue;
 	}
       if (elf_local_got_refcounts (abfd) == NULL)
 	{
 	  elf_local_got_refcounts (abfd)
-	    = bfd_zalloc (abfd, symtab_hdr->sh_info * sizeof (bfd_signed_vma));
+	    = bfd_zalloc (abfd, (symtab_hdr->sh_info
+				 * sizeof (bfd_signed_vma)));
 	  if (elf_local_got_refcounts (abfd) == NULL)
 	    return false;
 	}
@@ -241,19 +371,50 @@ isa_check_relocs (bfd *abfd, struct bfd_link_info *info,
   return true;
 }
 
+/* Nothing: what uses a function or a variable of another file, uses the table.  */
+
 static bool
-isa_place_got_entry (struct elf_link_hash_entry *h, void *data)
+isa_adjust_dynamic_symbol (struct bfd_link_info *info ATTRIBUTE_UNUSED,
+			   struct elf_link_hash_entry *h ATTRIBUTE_UNUSED)
+{
+  return true;
+}
+
+static bool
+isa_place_symbol (struct elf_link_hash_entry *h, void *data)
 {
   struct bfd_link_info *info = data;
-  asection *got = elf_hash_table (info)->sgot;
+  struct elf_link_hash_table *htab = elf_hash_table (info);
+
+  if (h->root.type == bfd_link_hash_indirect)
+    return true;
+  if (htab->dynamic_sections_created && h->dynindx == -1 && !h->forced_local
+      && h->root.type == bfd_link_hash_undefweak
+      && ELF_ST_VISIBILITY (h->other) == STV_DEFAULT
+      && (h->got.refcount > 0 || h->dyn_relocs != NULL)
+      && !bfd_elf_link_record_dynamic_symbol (info, h))
+    return false;
 
   if (h->got.refcount > 0)
     {
-      h->got.offset = got->size;
-      got->size += 4;
+      h->got.offset = htab->sgot->size;
+      htab->sgot->size += 4;
+      if (isa_entry_waits (info, h, h->type == STT_TLS))
+	htab->srelgot->size += sizeof (Elf32_External_Rela);
     }
   else
     h->got.offset = (bfd_vma) -1;
+
+  if (isa_is_elsewhere (info, h) || isa_moves (info, h))
+    for (struct elf_dyn_relocs *p = h->dyn_relocs; p != NULL; p = p->next)
+      {
+	if (discarded_section (p->sec))
+	  continue;
+	elf_section_data (p->sec)->sreloc->size
+	  += p->count * sizeof (Elf32_External_Rela);
+	if ((p->sec->output_section->flags & SEC_READONLY) != 0)
+	  info->flags |= DF_TEXTREL;
+      }
   return true;
 }
 
@@ -261,43 +422,98 @@ static bool
 isa_late_size_sections (struct bfd_link_info *info)
 {
   struct elf_link_hash_table *htab = elf_hash_table (info);
-  asection *got = htab->sgot;
+  bool has_relocs = false;
 
-  if (got == NULL)
+  if (htab->dynobj == NULL)
     return true;
+  if (htab->dynamic_sections_created && bfd_link_executable (info)
+      && !info->nointerp)
+    {
+      htab->interp->size = sizeof ISA_INTERPRETER;
+      htab->interp->contents = (bfd_byte *) ISA_INTERPRETER;
+      htab->interp->alloced = 1;
+    }
+
   for (bfd *ibfd = info->input_bfds; ibfd != NULL; ibfd = ibfd->link.next)
     {
       bfd_signed_vma *local;
 
-      if (bfd_get_flavour (ibfd) != bfd_target_elf_flavour
-	  || (local = elf_local_got_refcounts (ibfd)) == NULL)
+      if (bfd_get_flavour (ibfd) != bfd_target_elf_flavour)
+	continue;
+      if (bfd_link_pic (info))
+	for (asection *sec = ibfd->sections; sec != NULL; sec = sec->next)
+	  for (struct elf_dyn_relocs *p
+		 = elf_section_data (sec)->local_dynrel;
+	       p != NULL; p = p->next)
+	    if (!discarded_section (p->sec) && p->count != 0)
+	      {
+		elf_section_data (p->sec)->sreloc->size
+		  += p->count * sizeof (Elf32_External_Rela);
+		if ((p->sec->output_section->flags & SEC_READONLY) != 0)
+		  info->flags |= DF_TEXTREL;
+	      }
+      if ((local = elf_local_got_refcounts (ibfd)) == NULL)
 	continue;
       for (unsigned i = 0; i < elf_symtab_hdr (ibfd).sh_info; i++)
 	if (local[i] > 0)
 	  {
-	    local[i] = got->size;
-	    got->size += 4;
+	    local[i] = htab->sgot->size;
+	    htab->sgot->size += 4;
+	    Elf_Internal_Sym *sym
+	      = bfd_sym_from_r_symndx (&htab->sym_cache, ibfd, i);
+	    if (sym == NULL)
+	      return false;
+	    if (isa_entry_waits (info, NULL,
+				 ELF_ST_TYPE (sym->st_info) == STT_TLS))
+	      htab->srelgot->size += sizeof (Elf32_External_Rela);
 	  }
 	else
 	  local[i] = -1;
     }
-  elf_link_hash_traverse (htab, isa_place_got_entry, info);
+  elf_link_hash_traverse (htab, isa_place_symbol, info);
 
-  got->contents = bfd_zalloc (htab->dynobj, got->size);
-  got->alloced = 1;
-  /* The others that came with it are for dynamic linking.  */
-  if (htab->srelgot != NULL)
-    htab->srelgot->flags |= SEC_EXCLUDE;
-  if (htab->sgotplt != NULL && htab->sgotplt != got
+  if (htab->sgotplt != NULL && htab->sgotplt != htab->sgot
       && (htab->hgot == NULL || !htab->hgot->ref_regular))
+    htab->sgotplt->size = 0;
+
+  for (asection *sec = htab->dynobj->sections; sec != NULL; sec = sec->next)
     {
-      htab->sgotplt->size = 0;
-      htab->sgotplt->flags |= SEC_EXCLUDE;
+      if ((sec->flags & SEC_LINKER_CREATED) == 0)
+	continue;
+      if (startswith (sec->name, ".rela"))
+	{
+	  has_relocs |= sec->size != 0;
+	  /* Counts what is written.  */
+	  sec->reloc_count = 0;
+	}
+      else if (sec != htab->sgot && sec != htab->sgotplt && sec != htab->splt
+	       && sec != htab->sdynbss && sec != htab->sdynrelro)
+	continue;
+      if (sec->size == 0)
+	{
+	  sec->flags |= SEC_EXCLUDE;
+	  continue;
+	}
+      if ((sec->flags & SEC_HAS_CONTENTS) == 0)
+	continue;
+      sec->contents = bfd_zalloc (htab->dynobj, sec->size);
+      if (sec->contents == NULL)
+	return false;
+      sec->alloced = 1;
     }
-  return got->size == 0 || got->contents != NULL;
+  return _bfd_elf_add_dynamic_tags (info, has_relocs);
 }
 
-/* The table is complete by then, but this must exist.  */
+static bool
+isa_finish_dynamic_symbol (struct bfd_link_info *info,
+			   struct elf_link_hash_entry *h, Elf_Internal_Sym *sym)
+{
+  if (h == elf_hash_table (info)->hdynamic || h == elf_hash_table (info)->hgot)
+    sym->st_shndx = SHN_ABS;
+  return true;
+}
+
+/* All is complete by then, but this must exist.  */
 
 static bool
 isa_finish_dynamic_sections (struct bfd_link_info *info ATTRIBUTE_UNUSED,
@@ -306,23 +522,82 @@ isa_finish_dynamic_sections (struct bfd_link_info *info ATTRIBUTE_UNUSED,
   return true;
 }
 
-/* The address of the entry of a symbol whose address is VALUE.  */
+/* Those for the loader that need no symbol come first: it may do them at once.  */
+
+static enum elf_reloc_type_class
+isa_reloc_type_class (const struct bfd_link_info *info ATTRIBUTE_UNUSED,
+		      const asection *sec ATTRIBUTE_UNUSED,
+		      const Elf_Internal_Rela *rel)
+{
+  return (ELF32_R_TYPE (rel->r_info) == isa_dynamic_type (ISA_LOADED)
+	  ? reloc_class_relative : reloc_class_normal);
+}
+
+/* Let the loader put VALUE, or with the symbol H that and MORE, at WHERE.  */
+
+static bool
+isa_load_later (struct bfd_link_info *info, asection *sreloc, bfd_vma where,
+		enum isa_dynamic what, struct elf_link_hash_entry *h,
+		bfd_vma value)
+{
+  Elf_Internal_Rela rel;
+  unsigned type = isa_dynamic_type (what);
+
+  if (type == 0)
+    {
+      _bfd_error_handler (_("the description of %s has no number for what"
+			    " loads a program"), ISA_NAME);
+      bfd_set_error (bfd_error_bad_value);
+      return false;
+    }
+  rel.r_offset = where;
+  rel.r_info = ELF32_R_INFO (h != NULL ? h->dynindx : 0, type);
+  rel.r_addend = value;
+  BFD_ASSERT ((sreloc->reloc_count + 1) * sizeof (Elf32_External_Rela)
+	      <= sreloc->size);
+  _bfd_elf_append_rela (info->output_bfd, sreloc, &rel);
+  return true;
+}
+
+/* How far VALUE is from the thread pointer, which is at the start of the
+   thread-local variables.  A program without them may name one that is weak.  */
+
+static bfd_vma
+isa_thread_offset (struct bfd_link_info *info, bfd_vma value)
+{
+  asection *tls = elf_hash_table (info)->tls_sec;
+  return tls != NULL ? value - tls->vma : value;
+}
+
+/* The address of the entry of a symbol whose address is VALUE; IS_THREAD: of how
+   far it is from the thread pointer.  */
 
 static bfd_vma
 isa_got_entry (struct bfd_link_info *info, bfd *input_bfd,
 	       struct elf_link_hash_entry *h, unsigned long symndx,
-	       bfd_vma value)
+	       bfd_vma value, bool is_thread, bool *ok)
 {
   asection *got = elf_hash_table (info)->sgot;
+  asection *sreloc = elf_hash_table (info)->srelgot;
   bfd_vma *offset = h != NULL ? &h->got.offset
 			      : &elf_local_got_offsets (input_bfd)[symndx];
+  bfd_vma entry = got->output_section->vma + got->output_offset + (*offset & ~1);
 
   if ((*offset & 1) == 0)
     {
-      bfd_put_32 (info->output_bfd, value, got->contents + *offset);
       *offset |= 1;
+      if (is_thread)
+	value = isa_thread_offset (info, value);
+      if (isa_is_elsewhere (info, h))
+	*ok &= isa_load_later (info, sreloc, entry,
+			       is_thread ? ISA_THREAD : ISA_SYMBOL, h, 0);
+      else if (isa_entry_waits (info, h, is_thread))
+	*ok &= isa_load_later (info, sreloc, entry,
+			       is_thread ? ISA_THREAD : ISA_LOADED, NULL, value);
+      else
+	bfd_put_32 (info->output_bfd, value, got->contents + (*offset & ~1));
     }
-  return got->output_section->vma + got->output_offset + (*offset & ~1);
+  return entry;
 }
 
 /* The relocation of the instruction at OFFSET that has the other part of an
@@ -474,7 +749,42 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 	continue;
 
       if (relocation != NULL && relocation->is_got)
-	value = isa_got_entry (info, input_bfd, h, symndx, value);
+	value = isa_got_entry (info, input_bfd, h, symndx, value,
+			       relocation->is_thread, &ok);
+      else if ((input_section->flags & SEC_ALLOC) != 0)
+	{
+	  /* Only the table and data can wait for the loader, and what is the same
+	     wherever the file is.  */
+	  bool is_absolute
+	    = (isa_data_of[type] >= 0
+	       ? !howto->pc_relative
+	       : (relocation != NULL && !relocation->is_relative
+		  && !relocation->is_thread));
+	  const char *wrong = NULL;
+
+	  if (type == 0 || isa_is_address (type))
+	    ;
+	  else if (relocation != NULL && relocation->is_thread)
+	    wrong = (bfd_link_dll (info) || isa_is_elsewhere (info, h)
+		     ? _("a thread-local variable") : NULL);
+	  else if (isa_is_elsewhere (info, h))
+	    wrong = _("what may be in another file");
+	  else if (is_absolute && isa_moves (info, h))
+	    wrong = _("an address that is not known yet");
+	  if (wrong != NULL)
+	    {
+	      _bfd_error_handler
+		/* xgettext:c-format */
+		(_("%pB(%pA+%#" PRIx64 "): this uses %s, `%s': compile it with"
+		   " -fPIC"),
+		 input_bfd, input_section, (uint64_t) rel->r_offset, wrong,
+		 h != NULL ? h->root.root.string
+		 : bfd_elf_sym_name (input_bfd, symtab_hdr,
+				     local_syms + symndx, sec));
+	      bfd_set_error (bfd_error_bad_value);
+	      ok = false;
+	    }
+	}
       targets[rel - relocs] = value + rel->r_addend;
     }
 
@@ -502,6 +812,34 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 	{
 	  unsigned bits = howto->bitsize;
 
+	  if (isa_is_address (type) && (input_section->flags & SEC_ALLOC) != 0)
+	    {
+	      unsigned long symndx = ELF32_R_SYM (rel->r_info);
+	      struct elf_link_hash_entry *h
+		= (symndx < symtab_hdr->sh_info ? NULL
+		   : sym_hashes[symndx - symtab_hdr->sh_info]);
+	      asection *sreloc = elf_section_data (input_section)->sreloc;
+	      bool is_elsewhere;
+
+	      while (h != NULL && (h->root.type == bfd_link_hash_indirect
+				   || h->root.type == bfd_link_hash_warning))
+		h = (struct elf_link_hash_entry *) h->root.u.i.link;
+	      is_elsewhere = isa_is_elsewhere (info, h);
+	      if (is_elsewhere || isa_moves (info, h))
+		{
+		  bfd_vma offset
+		    = _bfd_elf_section_offset (info->output_bfd, info,
+					       input_section, rel->r_offset);
+		  /* Else it is in an entry of .eh_frame that goes.  */
+		  if (offset != (bfd_vma) -1 && offset != (bfd_vma) -2)
+		    ok &= isa_load_later (info, sreloc, start + offset,
+					  is_elsewhere ? ISA_SYMBOL : ISA_LOADED,
+					  is_elsewhere ? h : NULL,
+					  is_elsewhere ? rel->r_addend : value);
+		  if (is_elsewhere)
+		    value = 0;
+		}
+	    }
 	  if (howto->pc_relative)
 	    value -= here;
 	  /* Addresses have 32 bits, and are the same modulo that.  */
@@ -529,14 +867,8 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 				  &bits);
 	  else
 	    {
-	      if (relocation->is_thread)
-		{
-		  /* The thread pointer is at the start of the variables.  A
-		     program without them may name one that is weak.  */
-		  asection *tls = elf_hash_table (info)->tls_sec;
-		  if (tls != NULL)
-		    value -= tls->vma;
-		}
+	      if (relocation->is_thread && !relocation->is_got)
+		value = isa_thread_offset (info, value);
 	      else if (relocation->is_paired)
 		{
 		  /* The symbol is where the other part of the address is, and
@@ -641,7 +973,11 @@ isa_merge_private_bfd_data (bfd *ibfd, struct bfd_link_info *info)
 #define elf_backend_relocate_section		isa_relocate_section
 #define elf_backend_check_relocs		isa_check_relocs
 #define elf_backend_late_size_sections		isa_late_size_sections
+#define elf_backend_create_dynamic_sections	_bfd_elf_create_dynamic_sections
+#define elf_backend_adjust_dynamic_symbol	isa_adjust_dynamic_symbol
+#define elf_backend_finish_dynamic_symbol	isa_finish_dynamic_symbol
 #define elf_backend_finish_dynamic_sections	isa_finish_dynamic_sections
+#define elf_backend_reloc_type_class		isa_reloc_type_class
 
 #define elf_backend_can_gc_sections		1
 #define elf_backend_default_execstack		0
@@ -649,6 +985,8 @@ isa_merge_private_bfd_data (bfd *ibfd, struct bfd_link_info *info)
 #define elf_backend_rela_normal			1
 #define elf_backend_want_got_plt		0
 #define elf_backend_got_header_size		0
+#define elf_backend_plt_readonly		1
+#define elf_backend_want_dynbss			0
 
 #define bfd_elf32_bfd_reloc_type_lookup		isa_reloc_type_lookup
 #define bfd_elf32_bfd_reloc_name_lookup		isa_reloc_name_lookup
