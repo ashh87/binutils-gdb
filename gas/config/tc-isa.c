@@ -32,7 +32,7 @@ const char comment_chars[] = "#";
 const char line_comment_chars[] = "#";
 const char line_separator_chars[] = ";";
 const char EXP_CHARS[] = "eE";
-const char FLT_CHARS[] = "rRsSfFdDxXpP";
+const char FLT_CHARS[] = "rRsSfFdDxXpPhHb";
 
 /* Registers by name; and for each mnemonic its first form.  Forms of the same
    one are linked in their order.  */
@@ -72,8 +72,13 @@ md_show_usage (FILE *stream)
 
 /*** Tables.  ***/
 
-/* gas has .8byte, .4byte and the like; and no directive here.  */
-const pseudo_typeS md_pseudo_table[] = { {NULL, NULL, 0} };
+/* gas has .8byte, .4byte and the like.  */
+const pseudo_typeS md_pseudo_table[] =
+{
+  {"float16", float_cons, 'h'},
+  {"bfloat16", float_cons, 'b'},
+  {NULL, NULL, 0}
+};
 
 void
 isa_pop_insert (void)
@@ -109,6 +114,7 @@ isa_pop_insert (void)
 	}
     }
   pop_insert (table);
+  pop_insert (md_pseudo_table);
 }
 
 void
@@ -342,7 +348,8 @@ parse_number (const struct isa_form *form, unsigned index, const char *s,
       if (*next == ',' || *next == '(' || *next == ')'
 	  || is_end_of_stmt (*next))
 	for (unsigned i = 0; i < operand->nnames && !is_name; i++)
-	  if (strcmp (operand->names[i].name, word) == 0)
+	  if (strcmp (operand->names[i].name + (operand->names[i].name[0] == ','),
+		      word) == 0)
 	    {
 	      is_name = true;
 	      to->is_number = true;
@@ -423,6 +430,18 @@ parse_number (const struct isa_form *form, unsigned index, const char *s,
   return true;
 }
 
+/* What an operand is that is not there, if it need not be: its name for
+   that is empty.  */
+
+static const struct isa_name *
+ending_of (const struct isa_operand *operand)
+{
+  for (unsigned i = 0; i < operand->nnames; i++)
+    if (operand->names[i].name[0] == '\0')
+      return &operand->names[i];
+  return NULL;
+}
+
 /* If the operands at S are those of FORM, what they are.  */
 
 static bool
@@ -471,6 +490,19 @@ match (const struct isa_form *form, const char *s, struct given *given,
 	    return fail (failure, s, _("expected a register"));
 	  s = end;
 	  continue;
+	}
+      /* One that need not be there, with a comma before it if it is.  */
+      if (ending_of (operand) != NULL)
+	{
+	  if (is_end_of_stmt (*s))
+	    {
+	      to->is_number = true;
+	      to->number = ending_of (operand)->value;
+	      continue;
+	    }
+	  if (*s != ',')
+	    return fail (failure, s, _("expected ','"));
+	  s = skip_space (s + 1);
 	}
       if (*s == '(' && register_at (skip_space (s + 1), &end) != NULL)
 	{
