@@ -857,6 +857,33 @@ isa_force_relocation (fixS *fix)
 	  || generic_force_reloc (fix));
 }
 
+/* The number of the relocation that does KIND with the data of FIX, or
+   BFD_RELOC_UNUSED.  */
+
+static bfd_reloc_code_real_type
+data_code (const fixS *fix, enum isa_data_kind kind)
+{
+  for (unsigned i = 0; i < isa_tables.ndata_relocations; i++)
+    if (isa_tables.data_relocations[i].bits == 8u * fix->fx_size
+	&& isa_tables.data_relocations[i].kind == kind)
+      return BFD_RELOC_UNUSED + 1 + isa_tables.nfixups + i;
+  return BFD_RELOC_UNUSED;
+}
+
+/* Can the linker put a distance between two symbols where FIX is?  */
+
+int
+isa_has_difference (fixS *fix)
+{
+  return (fixup_of (fix) == NULL
+	  && (fix->fx_subsy == NULL
+	      || S_GET_SEGMENT (fix->fx_subsy) != reg_section)
+	  && (fix->fx_addsy == NULL
+	      || S_GET_SEGMENT (fix->fx_addsy) != reg_section)
+	  && data_code (fix, ISA_DATA_SUM) != BFD_RELOC_UNUSED
+	  && data_code (fix, ISA_DATA_DIFFERENCE) != BFD_RELOC_UNUSED);
+}
+
 long
 md_pcrel_from (fixS *fix)
 {
@@ -864,7 +891,7 @@ md_pcrel_from (fixS *fix)
 }
 
 void
-md_apply_fix (fixS *fix, valueT *value, segT seg ATTRIBUTE_UNUSED)
+md_apply_fix (fixS *fix, valueT *value, segT seg)
 {
   const struct isa_fixup *fixup = fixup_of (fix);
   char *where = fix->fx_frag->fr_literal + fix->fx_where;
@@ -873,7 +900,15 @@ md_apply_fix (fixS *fix, valueT *value, segT seg ATTRIBUTE_UNUSED)
       && (fixup == NULL || fixup->relocation < 0))
     fix->fx_done = 1;
   if (!fix->fx_done)
-    return;
+    {
+      /* Without a relocation for the distance from here, that from the start of
+	 the section and this place in it.  */
+      if (fixup == NULL && fix->fx_pcrel && fix->fx_subsy == NULL
+	  && data_code (fix, ISA_DATA_DISTANCE) == BFD_RELOC_UNUSED
+	  && isa_has_difference (fix))
+	fix->fx_subsy = section_symbol (seg);
+      return;
+    }
   if (fixup == NULL)
     {
       md_number_to_chars (where, *value, fix->fx_size);
@@ -896,31 +931,14 @@ md_apply_fix (fixS *fix, valueT *value, segT seg ATTRIBUTE_UNUSED)
 			ISA_INSN_BYTES);
 }
 
-arelent *
-tc_gen_reloc (asection *section ATTRIBUTE_UNUSED, fixS *fix)
-{
-  bfd_reloc_code_real_type code = fix->fx_r_type;
-  arelent *rel;
+/* A relocation for symbol TO, plus MORE, with CODE at FIX.  */
 
-  if (fix->fx_pcrel)
-    switch (code)
-      {
-      case BFD_RELOC_8:
-	code = BFD_RELOC_8_PCREL;
-	break;
-      case BFD_RELOC_16:
-	code = BFD_RELOC_16_PCREL;
-	break;
-      case BFD_RELOC_32:
-	code = BFD_RELOC_32_PCREL;
-	break;
-      case BFD_RELOC_64:
-	code = BFD_RELOC_64_PCREL;
-	break;
-      default:
-	break;
-      }
-  rel = notes_alloc (sizeof (arelent));
+static arelent *
+new_relocation (fixS *fix, bfd_reloc_code_real_type code, symbolS *to,
+		offsetT more)
+{
+  arelent *rel = notes_alloc (sizeof (arelent));
+
   rel->howto = bfd_reloc_type_lookup (stdoutput, code);
   if (rel->howto == NULL)
     {
@@ -930,10 +948,32 @@ tc_gen_reloc (asection *section ATTRIBUTE_UNUSED, fixS *fix)
       return NULL;
     }
   rel->sym_ptr_ptr = notes_alloc (sizeof (asymbol *));
-  *rel->sym_ptr_ptr = symbol_get_bfdsym (fix->fx_addsy);
+  *rel->sym_ptr_ptr = symbol_get_bfdsym (to);
   rel->address = fix->fx_frag->fr_address + fix->fx_where;
-  rel->addend = fix->fx_offset;
+  rel->addend = more;
   return rel;
+}
+
+arelent **
+tc_gen_reloc (asection *section ATTRIBUTE_UNUSED, fixS *fix)
+{
+  static arelent *rels[MAX_RELOC_EXPANSION + 1];
+  bfd_reloc_code_real_type code = fix->fx_r_type;
+
+  rels[0] = rels[1] = NULL;
+  if (fix->fx_subsy != NULL)
+    {
+      rels[0] = new_relocation (fix, data_code (fix, ISA_DATA_SUM),
+				fix->fx_addsy, fix->fx_offset);
+      rels[1] = new_relocation (fix, data_code (fix, ISA_DATA_DIFFERENCE),
+				fix->fx_subsy,
+				fix->fx_pcrel ? md_pcrel_from (fix) : 0);
+      return rels;
+    }
+  if (fix->fx_pcrel && fixup_of (fix) == NULL)
+    code = data_code (fix, ISA_DATA_DISTANCE);
+  rels[0] = new_relocation (fix, code, fix->fx_addsy, fix->fx_offset);
+  return rels;
 }
 
 /*** The rest.  ***/

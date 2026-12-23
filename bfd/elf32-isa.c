@@ -76,9 +76,9 @@ isa_init_howtos (void)
       isa_data_of[data->elf_type] = i;
       isa_howtos[data->elf_type] = (struct reloc_howto_struct)
 	HOWTO (data->elf_type, 0, (int) data->bits / 8, data->bits,
-	       data->is_relative, 0, complain_overflow_bitfield,
+	       data->kind == ISA_DATA_DISTANCE, 0, complain_overflow_bitfield,
 	       bfd_elf_generic_reloc, data->name, false, 0, mask,
-	       data->is_relative);
+	       data->kind == ISA_DATA_DISTANCE);
     }
 }
 
@@ -91,7 +91,8 @@ isa_howto (unsigned type)
   return &isa_howtos[type];
 }
 
-/* gas numbers fixups from BFD_RELOC_UNUSED + 1.  */
+/* gas numbers fixups from BFD_RELOC_UNUSED + 1, and what can happen to data after
+   them.  */
 
 static reloc_howto_type *
 isa_reloc_type_lookup (bfd *abfd ATTRIBUTE_UNUSED,
@@ -137,13 +138,17 @@ isa_reloc_type_lookup (bfd *abfd ATTRIBUTE_UNUSED,
 	    = isa_tables.fixups[code - BFD_RELOC_UNUSED - 1].elf_type;
 	  return type < 0 ? NULL : isa_howto (type);
 	}
+      code -= isa_tables.nfixups;
+      if (code > BFD_RELOC_UNUSED
+	  && code - BFD_RELOC_UNUSED - 1 < isa_tables.ndata_relocations)
+	return isa_howto (isa_tables.data_relocations[code - BFD_RELOC_UNUSED
+						      - 1].elf_type);
       return NULL;
     }
   for (unsigned i = 0; i < isa_tables.ndata_relocations; i++)
     if (isa_tables.data_relocations[i].bits == bits
-	&& isa_tables.data_relocations[i].is_relative == is_relative
-	&& !isa_tables.data_relocations[i].is_loaded
-	&& !isa_tables.data_relocations[i].is_thread)
+	&& (isa_tables.data_relocations[i].kind
+	    == (is_relative ? ISA_DATA_DISTANCE : ISA_DATA_ADDRESS)))
       return isa_howto (isa_tables.data_relocations[i].elf_type);
   return NULL;
 }
@@ -198,17 +203,13 @@ isa_relocation_of (unsigned type)
    there, that of a place in this file, or the distance of a variable from the
    thread pointer.  */
 
-enum isa_dynamic { ISA_SYMBOL, ISA_LOADED, ISA_THREAD };
-
 static unsigned
-isa_dynamic_type (enum isa_dynamic what)
+isa_dynamic_type (enum isa_data_kind what)
 {
   for (unsigned i = 0; i < isa_tables.ndata_relocations; i++)
     {
       const struct isa_data_relocation *data = &isa_tables.data_relocations[i];
-      if (data->bits == 32 && !data->is_relative
-	  && data->is_loaded == (what == ISA_LOADED)
-	  && data->is_thread == (what == ISA_THREAD))
+      if (data->bits == 32 && data->kind == what)
 	return data->elf_type;
     }
   return 0;
@@ -219,7 +220,7 @@ isa_dynamic_type (enum isa_dynamic what)
 static bool
 isa_is_address (unsigned type)
 {
-  return type != 0 && type == isa_dynamic_type (ISA_SYMBOL);
+  return type != 0 && type == isa_dynamic_type (ISA_DATA_ADDRESS);
 }
 
 /* Is the address of H only known when the program is loaded?  */
@@ -529,7 +530,7 @@ isa_reloc_type_class (const struct bfd_link_info *info ATTRIBUTE_UNUSED,
 		      const asection *sec ATTRIBUTE_UNUSED,
 		      const Elf_Internal_Rela *rel)
 {
-  return (ELF32_R_TYPE (rel->r_info) == isa_dynamic_type (ISA_LOADED)
+  return (ELF32_R_TYPE (rel->r_info) == isa_dynamic_type (ISA_DATA_LOADED)
 	  ? reloc_class_relative : reloc_class_normal);
 }
 
@@ -537,7 +538,7 @@ isa_reloc_type_class (const struct bfd_link_info *info ATTRIBUTE_UNUSED,
 
 static bool
 isa_load_later (struct bfd_link_info *info, asection *sreloc, bfd_vma where,
-		enum isa_dynamic what, struct elf_link_hash_entry *h,
+		enum isa_data_kind what, struct elf_link_hash_entry *h,
 		bfd_vma value)
 {
   Elf_Internal_Rela rel;
@@ -590,10 +591,10 @@ isa_got_entry (struct bfd_link_info *info, bfd *input_bfd,
 	value = isa_thread_offset (info, value);
       if (isa_is_elsewhere (info, h))
 	*ok &= isa_load_later (info, sreloc, entry,
-			       is_thread ? ISA_THREAD : ISA_SYMBOL, h, 0);
+			       is_thread ? ISA_DATA_THREAD : ISA_DATA_ADDRESS, h, 0);
       else if (isa_entry_waits (info, h, is_thread))
 	*ok &= isa_load_later (info, sreloc, entry,
-			       is_thread ? ISA_THREAD : ISA_LOADED, NULL, value);
+			       is_thread ? ISA_DATA_THREAD : ISA_DATA_LOADED, NULL, value);
       else
 	bfd_put_32 (info->output_bfd, value, got->contents + (*offset & ~1));
     }
@@ -810,8 +811,18 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 	wrong = _("this relocation is outside of its section");
       else if (isa_data_of[type] >= 0)
 	{
+	  enum isa_data_kind kind
+	    = isa_tables.data_relocations[isa_data_of[type]].kind;
 	  unsigned bits = howto->bitsize;
 
+	  if (kind == ISA_DATA_SUM || kind == ISA_DATA_DIFFERENCE)
+	    {
+	      bfd_vma old = isa_get (input_bfd, howto->size, where);
+	      value &= 0xffffffff;
+	      isa_put (input_bfd, howto->size,
+		       kind == ISA_DATA_SUM ? old + value : old - value, where);
+	      continue;
+	    }
 	  if (isa_is_address (type) && (input_section->flags & SEC_ALLOC) != 0)
 	    {
 	      unsigned long symndx = ELF32_R_SYM (rel->r_info);
@@ -833,7 +844,7 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 		  /* Else it is in an entry of .eh_frame that goes.  */
 		  if (offset != (bfd_vma) -1 && offset != (bfd_vma) -2)
 		    ok &= isa_load_later (info, sreloc, start + offset,
-					  is_elsewhere ? ISA_SYMBOL : ISA_LOADED,
+					  is_elsewhere ? ISA_DATA_ADDRESS : ISA_DATA_LOADED,
 					  is_elsewhere ? h : NULL,
 					  is_elsewhere ? rel->r_addend : value);
 		  if (is_elsewhere)

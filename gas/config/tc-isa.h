@@ -49,8 +49,13 @@ extern void isa_pop_insert (void);
 #define FAKE_LABEL_NAME ".L0 "
 #define FAKE_LABEL_CHAR ' '
 
-/* `symbol - .' is a relocation.  */
+/* `symbol - .' is a relocation, and the distance between any two symbols is a
+   pair of them.  */
 #define DIFF_EXPR_OK 1
+extern int isa_has_difference (struct fix *);
+#define TC_VALIDATE_FIX_SUB(FIX, SEG) isa_has_difference (FIX)
+#define RELOC_EXPANSION_POSSIBLE
+#define MAX_RELOC_EXPANSION 2
 
 #define MD_APPLY_SYM_VALUE(FIX) 0
 

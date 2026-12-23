@@ -92,16 +92,25 @@ struct isa_fixup
   int elf_type;			/* -1: only the assembler can resolve it.  */
 };
 
+enum isa_data_kind
+{
+  ISA_DATA_ADDRESS,
+  ISA_DATA_DISTANCE,		/* To a symbol.  */
+  /* For what loads a file: an address in it, as it is anywhere; and the distance
+     of a thread-local variable from the thread pointer.  */
+  ISA_DATA_LOADED,
+  ISA_DATA_THREAD,
+  /* An address added to what is there, or subtracted from it.  */
+  ISA_DATA_SUM,
+  ISA_DATA_DIFFERENCE
+};
+
 struct isa_data_relocation
 {
   const char *name;
   unsigned bits;
-  bool is_relative;		/* The distance to a symbol.  */
+  enum isa_data_kind kind;
   int elf_type;
-  /* For what loads a file: an address in it, as it is anywhere; and the distance
-     of a thread-local variable from the thread pointer.  */
-  bool is_loaded;
-  bool is_thread;
 };
 
 enum isa_directive_kind
