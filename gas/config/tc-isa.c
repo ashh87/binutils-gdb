@@ -126,6 +126,8 @@ md_begin (void)
       const char *name = isa_tables.forms[i].mnemonic;
       const struct isa_form *next = str_hash_find (forms, name);
 
+      if (ISA_FORM_HAS_SUFFIX (&isa_tables.forms[i]))
+	continue;
       next_form[i] = next == NULL ? -1 : next - isa_tables.forms;
       str_hash_insert (forms, name, &isa_tables.forms[i], 1);
     }
@@ -449,6 +451,9 @@ match (const struct isa_form *form, const char *s, struct given *given,
 	      if (ISSPACE (*text))
 		continue;
 	      s = skip_space (s);
+	      /* `lr.w a0, 0(a1)', where there is no offset.  */
+	      if (*text == '(' && *s == '0' && *skip_space (s + 1) == '(')
+		s = skip_space (s + 1);
 	      if (*s != *text)
 		return fail (failure, s, _("expected '%s'"), text);
 	      s++;

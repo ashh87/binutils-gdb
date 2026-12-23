@@ -184,6 +184,11 @@ struct isa_form
   uint64_t reads;		/* Which operands FITS looks at.  */
 };
 
+/* The first operand of FORM is the end of its mnemonic, for the disassembler;
+   other forms are for each ending.  */
+#define ISA_FORM_HAS_SUFFIX(FORM) \
+  ((FORM)->npieces > 1 && *(FORM)->pieces[1].text == '\t')
+
 struct isa_tables
 {
   const struct isa_file *files;

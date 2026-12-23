@@ -133,7 +133,7 @@ print_insn_isa (bfd_vma pc, disassemble_info *info)
     {
       const struct isa_piece *piece = &form->pieces[i];
 
-      if (i == 0)
+      if (i == 0 && !ISA_FORM_HAS_SUFFIX (form))
 	info->fprintf_styled_func (info->stream, dis_style_text, "\t");
       if (piece->operand < 0)
 	{
