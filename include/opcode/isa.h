@@ -189,6 +189,15 @@ struct isa_form
 #define ISA_FORM_HAS_SUFFIX(FORM) \
   ((FORM)->npieces > 1 && *(FORM)->pieces[1].text == '\t')
 
+/* A jump to an address in a register, and one to a near place that does the same
+   if that is the address.  */
+struct isa_direct_jump
+{
+  unsigned indirect, direct;	/* Instructions.  */
+  unsigned from, to;		/* Their fields for the return address.  */
+  unsigned fixup;		/* Of the direct one.  */
+};
+
 struct isa_tables
 {
   const struct isa_file *files;
@@ -211,6 +220,8 @@ struct isa_tables
      the order of INSTRUCTIONS.  */
   const struct isa_form *forms;
   unsigned nforms;
+  const struct isa_direct_jump *direct_jumps;
+  unsigned ndirect_jumps;
   const struct isa_field *fields;
   unsigned nfields;
 };

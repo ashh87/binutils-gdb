@@ -378,6 +378,38 @@ isa_put (bfd *abfd, unsigned bytes, bfd_vma value, bfd_byte *where)
     bfd_put_64 (abfd, value, where);
 }
 
+/* If the instruction at WHERE jumps to TARGET through a register, and that is
+   near HERE, let it jump there itself: the pipeline knows sooner where that is.
+   What gave the register its value stays, as others may use it.  */
+
+static bool
+isa_jump_directly (bfd *abfd, bfd_byte *where, bfd_vma here, bfd_vma target)
+{
+  uint64_t word = isa_get (abfd, ISA_INSN_BYTES, where), bits;
+
+  for (unsigned i = 0; i < isa_tables.ndirect_jumps; i++)
+    {
+      const struct isa_direct_jump *jump = &isa_tables.direct_jumps[i];
+      const struct isa_instruction *from
+	= &isa_tables.instructions[jump->indirect];
+      const struct isa_instruction *to = &isa_tables.instructions[jump->direct];
+      const struct isa_fixup *fixup = &isa_tables.fixups[jump->fixup];
+
+      if ((word & from->mask) != from->match
+	  || !isa_fits (fixup->field, fixup->shift, fixup->is_signed,
+			isa_decode (32, 0, true,
+				    (target - here) & 0xffffffff), &bits))
+	continue;
+      word = isa_insert (jump->to, to->match, isa_extract (jump->from, word));
+      word = isa_insert (fixup->field, word, bits);
+      if (to->legal && !to->legal (word))
+	continue;
+      isa_put (abfd, ISA_INSN_BYTES, word, where);
+      return true;
+    }
+  return false;
+}
+
 static int
 isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 		      asection *input_section, bfd_byte *contents,
@@ -515,6 +547,12 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 		  if (pair == NULL)
 		    wrong = _("nothing at the symbol gives the other part of"
 			      " this address");
+		  else if (info->disable_target_specific_optimizations <= 1
+			   && !isa_relocation_of (ELF32_R_TYPE
+						  (pair->r_info))->is_got
+			   && isa_jump_directly (input_bfd, where, here,
+						 targets[pair - relocs]))
+		    continue;
 		  else
 		    value = targets[pair - relocs] - (value - rel->r_addend);
 		}
