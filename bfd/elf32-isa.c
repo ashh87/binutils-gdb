@@ -305,7 +305,8 @@ isa_check_relocs (bfd *abfd, struct bfd_link_info *info, asection *sec,
 	htab->dynobj = abfd;
 
       if (isa_is_address (type) && (sec->flags & SEC_ALLOC) != 0
-	  && (bfd_link_pic (info) || h != NULL))
+	  && (bfd_link_pic (info)
+	      || (h != NULL && htab->dynamic_sections_created)))
 	{
 	  struct elf_dyn_relocs *p, **head;
 
