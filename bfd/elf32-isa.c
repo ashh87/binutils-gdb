@@ -584,6 +584,7 @@ isa_merge_private_bfd_data (bfd *ibfd ATTRIBUTE_UNUSED,
 #define elf_backend_finish_dynamic_sections	isa_finish_dynamic_sections
 
 #define elf_backend_can_gc_sections		1
+#define elf_backend_default_execstack		0
 #define elf_backend_can_refcount		1
 #define elf_backend_rela_normal			1
 #define elf_backend_want_got_plt		0
