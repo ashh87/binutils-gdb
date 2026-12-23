@@ -205,6 +205,7 @@ struct given
   bool is_number;
   int64_t number;
   int relocation;		/* `%name (expression)', or -1.  */
+  bool is_symbol;		/* After text such as `%name(': no register.  */
   expressionS expression;	/* If it is no number.  */
 };
 
@@ -415,7 +416,7 @@ parse_number (const struct isa_form *form, unsigned index, const char *s,
 
   if (is_name)
     ;
-  else if (is_register && !takes_address (form, index))
+  else if (is_register && !to->is_symbol && !takes_address (form, index))
     return fail (failure, s, _("expected a number"));
   else if (*s == '%')
     {
@@ -530,6 +531,9 @@ match (const struct isa_form *form, const char *s, struct given *given,
 		return fail (failure, s, _("expected '%s'"), text);
 	      s++;
 	    }
+	  if (strchr (piece->text, '%') != NULL && s[-1] == '('
+	      && p + 1 < form->npieces && form->pieces[p + 1].operand >= 0)
+	    given[form->pieces[p + 1].operand].is_symbol = true;
 	  continue;
 	}
 
