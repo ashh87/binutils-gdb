@@ -45,6 +45,10 @@ static int *next_form;
    nothing is ever relaxed.  */
 const char md_shortopts[] = "m:";
 enum { OPTION_IGNORED = OPTION_MD_BASE };
+
+/* Do functions take floating-point numbers in registers only for them?  */
+static bool is_hard = false;
+
 const struct option md_longopts[] =
 {
   {"fpic", no_argument, NULL, OPTION_IGNORED},
@@ -58,6 +62,14 @@ md_parse_option (int c, const char *arg)
 {
   if (c == OPTION_IGNORED)
     return 1;
+  if (c == 'm' && startswith (arg, "float-abi="))
+    {
+      const char *abi = arg + strlen ("float-abi=");
+      is_hard = strcmp (abi, "hard") == 0;
+      if (is_hard && ISA_ELF_NUMBER_FLAGS < 0)
+	as_fatal (_("the instruction set has no hard ABI"));
+      return is_hard || strcmp (abi, "soft") == 0;
+    }
   return (c == 'm'
 	  && (startswith (arg, "arch=") || startswith (arg, "abi=")
 	      || startswith (arg, "isa-spec=") || strcmp (arg, "relax") == 0
@@ -68,6 +80,10 @@ void
 md_show_usage (FILE *stream)
 {
   fprintf (stream, _("Instruction set: %s\n"), ISA_NAME);
+  if (ISA_ELF_NUMBER_FLAGS >= 0)
+    fprintf (stream, _("\
+  -mfloat-abi=soft|hard   floating-point numbers go to functions in registers\n\
+			  for integers (default), or for them\n"));
 }
 
 /*** Tables.  ***/
@@ -139,7 +155,13 @@ md_begin (void)
     }
 
   bfd_set_arch_mach (stdoutput, TARGET_ARCH, 0);
-  bfd_set_private_flags (stdoutput, ISA_ELF_FLAGS);
+}
+
+void
+isa_elf_final_processing (void)
+{
+  elf_elfheader (stdoutput)->e_flags
+    = ISA_ELF_FLAGS | (is_hard ? ISA_ELF_NUMBER_FLAGS : 0);
 }
 
 /*** Matching.  ***/

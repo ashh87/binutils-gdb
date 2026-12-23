@@ -37,6 +37,9 @@
 #define md_convert_frag(abfd, seg, frag) as_fatal (_("convert_frag\n"))
 
 /* The names of directives are in the description too.  */
+#define elf_tc_final_processing isa_elf_final_processing
+extern void isa_elf_final_processing (void);
+
 extern void isa_pop_insert (void);
 #define md_pop_insert() isa_pop_insert ()
 

@@ -558,14 +558,36 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 }
 
 /* Flags are for people: which set an object is for is known by whoever links
-   it.  The output has those of the description.  */
+   it.  The output has those of the description.  Only where functions take
+   floating-point numbers is looked at, in objects that have some.  */
 
 static bool
-isa_merge_private_bfd_data (bfd *ibfd ATTRIBUTE_UNUSED,
-			    struct bfd_link_info *info)
+isa_merge_private_bfd_data (bfd *ibfd, struct bfd_link_info *info)
 {
-  elf_elfheader (info->output_bfd)->e_flags = ISA_ELF_FLAGS;
-  elf_flags_init (info->output_bfd) = true;
+  bfd *obfd = info->output_bfd;
+  flagword hard = ISA_ELF_NUMBER_FLAGS < 0 ? 0 : ISA_ELF_NUMBER_FLAGS;
+  bool has_code = false;
+
+  for (asection *sec = ibfd->sections; sec != NULL; sec = sec->next)
+    has_code |= (sec->flags & SEC_CODE) != 0 && sec->size != 0;
+  if (bfd_get_flavour (ibfd) != bfd_target_elf_flavour
+      || elf_elfheader (ibfd)->e_machine != ISA_ELF_MACHINE || !has_code)
+    return true;
+  hard &= elf_elfheader (ibfd)->e_flags;
+  if (!elf_flags_init (obfd))
+    {
+      elf_elfheader (obfd)->e_flags = ISA_ELF_FLAGS | hard;
+      elf_flags_init (obfd) = true;
+    }
+  else if (elf_elfheader (obfd)->e_flags != (ISA_ELF_FLAGS | hard))
+    {
+      _bfd_error_handler
+	(_("%pB: functions take floating-point numbers in registers for %s, "
+	   "not as in the objects before it"),
+	 ibfd, hard ? "these" : "integers");
+      bfd_set_error (bfd_error_bad_value);
+      return false;
+    }
   return true;
 }
 
