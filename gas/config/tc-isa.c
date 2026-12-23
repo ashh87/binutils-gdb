@@ -96,10 +96,29 @@ const pseudo_typeS md_pseudo_table[] =
   {NULL, NULL, 0}
 };
 
+static void
+dot_form (int i)
+{
+  char *line, *text;
+  char end = find_end_of_line (input_line_pointer, 0)[0];
+  char *rest = input_line_pointer;
+
+  input_line_pointer = find_end_of_line (input_line_pointer, 0);
+  *input_line_pointer = 0;
+  line = concat (isa_tables.forms[i].mnemonic, " ", rest, (char *) NULL);
+  *input_line_pointer = end;
+  text = line;
+  md_assemble (text);
+  free (line);
+  demand_empty_rest_of_line ();
+}
+
 void
 isa_pop_insert (void)
 {
   pseudo_typeS *table = XCNEWVEC (pseudo_typeS, isa_tables.ndirectives + 1);
+  pseudo_typeS *dots = XCNEWVEC (pseudo_typeS, isa_tables.nforms + 1);
+  unsigned ndots = 0;
 
   for (unsigned i = 0; i < isa_tables.ndirectives; i++)
     {
@@ -129,7 +148,19 @@ isa_pop_insert (void)
 	  break;
 	}
     }
+  /* Forms may begin with a dot: `.insn'.  */
+  for (unsigned i = 0; i < isa_tables.nforms; i++)
+    if (isa_tables.forms[i].mnemonic[0] == '.'
+	&& (ndots == 0
+	    || strcmp (dots[ndots - 1].poc_name,
+		       isa_tables.forms[i].mnemonic + 1) != 0))
+      {
+	dots[ndots].poc_name = isa_tables.forms[i].mnemonic + 1;
+	dots[ndots].poc_handler = dot_form;
+	dots[ndots++].poc_val = i;
+      }
   pop_insert (table);
+  pop_insert (dots);
   pop_insert (md_pseudo_table);
 }
 
@@ -691,7 +722,7 @@ build (const struct isa_form *form, const struct given *given,
       const struct isa_instruction *insn
 	= &isa_tables.instructions[step->instruction];
 
-      made[s].word = insn->match | step->extra;
+      made[s].word = (insn->match & insn->mask) | step->extra;
       made[s].nfixes = 0;
       for (unsigned i = 0; i < step->narguments; i++)
 	if (!place (&insn->places[i], &step->arguments[i], given, labels,
