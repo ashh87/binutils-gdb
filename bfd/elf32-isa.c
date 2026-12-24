@@ -826,9 +826,9 @@ isa_fill (bfd *abfd, bfd_byte *where, bfd_vma count)
 {
   if (!ISA_HAVE_NOP)
     return count == 0;
-  for (; count >= ISA_INSN_BYTES;
-       where += ISA_INSN_BYTES, count -= ISA_INSN_BYTES)
-    isa_put (abfd, ISA_INSN_BYTES, ISA_NOP, where);
+  for (; count >= ISA_NOP_BYTES;
+       where += ISA_NOP_BYTES, count -= ISA_NOP_BYTES)
+    isa_put (abfd, ISA_NOP_BYTES, ISA_NOP, where);
   for (; ISA_SHORT_BYTES && count >= ISA_CODE_UNIT;
        where += ISA_SHORT_BYTES, count -= ISA_SHORT_BYTES)
     {
@@ -1325,7 +1325,8 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 	  if (bits < ISA_ADDRESS_BITS)
 	    {
 	      int64_t is = isa_address (value);
-	      overflow = is < -(1ll << (bits - 1)) || is >= 1ll << bits;
+	      overflow = (is < -(1ll << (bits - 1))
+			  || is >= 1ll << (bits - howto->pc_relative));
 	    }
 	  else if (bits > ISA_ADDRESS_BITS)
 	    value = (howto->pc_relative

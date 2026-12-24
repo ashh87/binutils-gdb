@@ -63,7 +63,11 @@ struct isa_number
   unsigned shift;
   bool is_signed;
   bool is_relative;		/* A symbol stands for the distance to it.  */
+  int bias;			/* That is from so far after the instruction.  */
+  int data;			/* The field is whole bytes, and this relocation
+				   of data puts a symbol there; or -1.  */
   enum isa_radix radix;
+  bool only_names;		/* It cannot be written as a number.  */
   const struct isa_name *names;	/* For some of its values.  */
   unsigned nnames;
 };
@@ -154,6 +158,7 @@ struct isa_place
 
 struct isa_instruction
 {
+  unsigned bytes;		/* All ISA_INSN_BYTES, unless ISA_LENGTHS.  */
   uint64_t mask, match;
   bool (*legal) (uint64_t word); /* 0: always.  */
   const struct isa_place *places;

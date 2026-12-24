@@ -72,6 +72,9 @@ extern int isa_force_relocation (struct fix *);
 extern void isa_handle_align (struct frag *);
 #define HANDLE_ALIGN(seg, frag) isa_handle_align (frag)
 
+/* A quote after a name is of the name, if the description has such names.  */
+#define tc_quote_ends_name ISA_QUOTES
+
 #define DWARF2_LINE_MIN_INSN_LENGTH ISA_CODE_UNIT
 
 #if ISA_STACK_POINTER >= 0

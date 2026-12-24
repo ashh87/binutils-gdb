@@ -1179,6 +1179,14 @@ do_scrub_chars (size_t (*get) (char *, size_t), char *tostart, size_t tolen,
 	  break;
 
 	case LEX_IS_ONECHAR_QUOTE:
+#ifdef tc_quote_ends_name
+	  /* As in AF', the name of a register.  */
+	  if (state == 9 && tc_quote_ends_name)
+	    {
+	      PUT (ch);
+	      break;
+	    }
+#endif
 #ifdef H_TICK_HEX
 	  if (state == 9 && enable_h_tick_hex)
 	    {

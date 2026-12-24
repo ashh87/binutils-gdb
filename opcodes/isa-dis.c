@@ -27,7 +27,7 @@
    about it.  */
 
 static int
-isa_find (uint64_t word)
+isa_find (uint64_t word, unsigned bytes)
 {
   int found = -1;
   unsigned most = 0;
@@ -37,7 +37,7 @@ isa_find (uint64_t word)
       const struct isa_instruction *insn = &isa_tables.instructions[i];
       unsigned count = 0;
 
-      if ((word & insn->mask) != insn->match)
+      if (insn->bytes > bytes || (word & insn->mask) != insn->match)
 	continue;
       for (uint64_t rest = insn->mask; rest; rest &= rest - 1)
 	count++;
@@ -64,7 +64,8 @@ isa_print_number (const struct isa_number *number, uint64_t bits, bfd_vma pc,
   if (number->is_relative)
     {
       info->insn_type = dis_branch;
-      info->target = (pc + value) & 0xffffffff;
+      info->target = ((pc + number->bias + value)
+		      & (~(bfd_vma) 0 >> (64 - ISA_ADDRESS_BITS)));
       info->print_address_func (info->target, info);
       return;
     }
@@ -99,6 +100,10 @@ print_insn_isa (bfd_vma pc, disassemble_info *info)
   info->bytes_per_line = ISA_INSN_BYTES;
   info->display_endian = BFD_ENDIAN_LITTLE;
   status = info->read_memory_func (pc, buffer, length, info);
+  /* Which one it is says how long it is.  */
+  while (ISA_LENGTHS && status == 0 && length < ISA_INSN_BYTES
+	 && info->read_memory_func (pc + length, buffer + length, 1, info) == 0)
+    length++;
   if (status == 0 && ISA_SHORT_BYTES)
     {
       for (unsigned i = 0; i < length; i++)
@@ -121,15 +126,20 @@ print_insn_isa (bfd_vma pc, disassemble_info *info)
 
   info->insn_info_valid = 1;
   info->insn_type = dis_nonbranch;
-  if (length == ISA_INSN_BYTES)
-    found = isa_find (word);
+  if (ISA_LENGTHS || length == ISA_INSN_BYTES)
+    {
+      found = isa_find (word, length);
+      if (ISA_LENGTHS && found >= 0)
+	length = isa_tables.instructions[found].bytes;
+      info->bytes_per_chunk = ISA_LENGTHS ? 1 : length;
+    }
   else
     {
       uint64_t whole;
 
       found = -1;
       if (isa_tables.shorts.expand (word, &whole))
-	found = isa_find (whole);
+	found = isa_find (whole, ISA_INSN_BYTES);
       if (found < 0)
 	{
 	  info->insn_type = dis_noninsn;
@@ -140,6 +150,15 @@ print_insn_isa (bfd_vma pc, disassemble_info *info)
 	  return length;
 	}
       word = whole;
+    }
+  if (found < 0 && ISA_LENGTHS)
+    {
+      info->insn_type = dis_noninsn;
+      info->fprintf_styled_func (info->stream, dis_style_assembler_directive,
+				 ".byte\t");
+      info->fprintf_styled_func (info->stream, dis_style_immediate, "0x%02x",
+				 buffer[0]);
+      return 1;
     }
   if (found < 0)
     {

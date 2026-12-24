@@ -236,6 +236,7 @@ ALL_EMULATION_SOURCES = \
 	eelf32frvfd.c \
 	eelf32ft32.c \
 	eelf32ip2k.c \
+	eelf16isa.c \
 	eelf32isa.c \
 	eelf32isa_linux.c \
 	eelf32iq10.c \

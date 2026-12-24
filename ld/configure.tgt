@@ -446,6 +446,7 @@ ia64-*-aix*)		targ_emul=elf64_aix
 ip2k-*-elf)		targ_emul=elf32ip2k
 			;;
 isa-*-elf)		targ_emul=elf${with_isa_bits:-32}isa
+			test "$with_isa_bits" = 16 ||
 			targ_extra_emuls=elf${with_isa_bits:-32}isa_linux
 			;;
 isa-*-linux*)		targ_emul=elf${with_isa_bits:-32}isa_linux
