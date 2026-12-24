@@ -195,6 +195,7 @@ struct isa_form
   unsigned nsteps;
   bool (*fits) (const uint64_t *operands); /* 0: always.  */
   uint64_t reads;		/* Which operands FITS looks at.  */
+  int short_form;		/* It is only this short form, or -1.  */
 };
 
 /* The first operand of FORM is the end of its mnemonic, for the disassembler;
@@ -209,6 +210,18 @@ struct isa_direct_jump
   unsigned indirect, direct;	/* Instructions.  */
   unsigned from, to;		/* Their fields for the return address.  */
   unsigned fixup;		/* Of the direct one.  */
+};
+
+/* Shorter words that stand for instructions.  The functions are explained where
+   hls-isa writes them.  */
+struct isa_short_forms
+{
+  unsigned bytes;		/* 0: there are none.  */
+  int count;
+  bool (*is_long) (unsigned start);
+  bool (*expand) (unsigned word, uint64_t *to);
+  bool (*bits) (int form, uint64_t word, uint64_t which, unsigned *to);
+  int (*shorten) (uint64_t word, uint64_t open, int only, unsigned *to);
 };
 
 struct isa_tables
@@ -237,6 +250,7 @@ struct isa_tables
   unsigned ndirect_jumps;
   const struct isa_field *fields;
   unsigned nfields;
+  struct isa_short_forms shorts;
 };
 
 /* In libbfd.  */

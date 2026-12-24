@@ -32,9 +32,10 @@
 #define md_operand(x)
 #define md_section_align(seg, size) (size)
 #define md_number_to_chars number_to_chars_littleendian
-#define md_estimate_size_before_relax(frag, seg) \
-  (as_fatal (_("estimate size\n")), 0)
-#define md_convert_frag(abfd, seg, frag) as_fatal (_("convert_frag\n"))
+
+/* Jumps to a symbol are short where that is near.  */
+extern long isa_relax_frag (segT, struct frag *, long);
+#define md_relax_frag(SEG, FRAG, STRETCH) isa_relax_frag (SEG, FRAG, STRETCH)
 
 /* The names of directives are in the description too.  */
 #define elf_tc_final_processing isa_elf_final_processing
@@ -70,7 +71,7 @@ extern int isa_force_relocation (struct fix *);
 extern void isa_handle_align (struct frag *);
 #define HANDLE_ALIGN(seg, frag) isa_handle_align (frag)
 
-#define DWARF2_LINE_MIN_INSN_LENGTH ISA_INSN_BYTES
+#define DWARF2_LINE_MIN_INSN_LENGTH ISA_CODE_UNIT
 
 #if ISA_STACK_POINTER >= 0
 #define TARGET_USE_CFIPOP 1

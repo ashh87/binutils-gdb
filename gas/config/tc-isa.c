@@ -42,7 +42,7 @@ static int *next_form;
 /*** Options.  ***/
 
 /* What compilers say about RISC-V is accepted: the description decides, and
-   nothing is ever relaxed.  */
+   the linker never relaxes anything.  */
 const char md_shortopts[] = "m:";
 enum { OPTION_IGNORED = OPTION_MD_BASE };
 
@@ -113,6 +113,49 @@ dot_form (int i)
   demand_empty_rest_of_line ();
 }
 
+/* May instructions be short?  With what `.option push' remembers.  */
+static bool may_shorten = ISA_SHORT_BYTES != 0;
+static struct saved
+{
+  bool may_shorten;
+  struct saved *before;
+} *saved_options;
+
+/* As for RISC-V.  Other options are about what we never do.  */
+
+static void
+s_option (int unused ATTRIBUTE_UNUSED)
+{
+  char *name;
+  char end = get_symbol_name (&name);
+
+  if (strcmp (name, "rvc") == 0)
+    may_shorten = true;
+  else if (strcmp (name, "norvc") == 0)
+    may_shorten = false;
+  else if (strcmp (name, "push") == 0)
+    {
+      struct saved *now = XNEW (struct saved);
+      now->may_shorten = may_shorten;
+      now->before = saved_options;
+      saved_options = now;
+    }
+  else if (strcmp (name, "pop") == 0)
+    {
+      struct saved *last = saved_options;
+      if (last == NULL)
+	as_bad (_(".option pop without .option push"));
+      else
+	{
+	  may_shorten = last->may_shorten;
+	  saved_options = last->before;
+	  free (last);
+	}
+    }
+  (void) restore_line_pointer (end);
+  ignore_rest_of_line ();
+}
+
 void
 isa_pop_insert (void)
 {
@@ -145,6 +188,8 @@ isa_pop_insert (void)
 	  break;
 	case ISA_IGNORE:
 	  entry->poc_handler = s_ignore;
+	  if (ISA_SHORT_BYTES && strcmp (entry->poc_name, "option") == 0)
+	    entry->poc_handler = s_option;
 	  break;
 	}
     }
@@ -736,10 +781,66 @@ build (const struct isa_form *form, const struct given *given,
   return true;
 }
 
+/* A jump whose length depends on the distance is in a frag of its own, with
+   these as its subtype.  */
+#define JUMP_SUBTYPE(FORM, FIXUP, IS_LONG) \
+  (((FORM) * isa_tables.nfixups + (FIXUP)) * 2 + (IS_LONG))
+#define JUMP_IS_LONG(SUBTYPE) (((SUBTYPE) & 1) != 0)
+#define JUMP_FIXUP(SUBTYPE) ((SUBTYPE) / 2 % isa_tables.nfixups)
+#define JUMP_FORM(SUBTYPE) ((SUBTYPE) / 2 / isa_tables.nfixups)
+
+/* If INSTRUCTION, which became MADE, can be short, put that there.  FORM as in
+   the shorten function.  */
+
+static bool
+emit_short (const struct made *made, const struct isa_instruction *instruction,
+	    int form)
+{
+  uint64_t open = 0;
+  unsigned word;
+  int fixup = -1;
+  char *where;
+
+  if (ISA_SHORT_BYTES == 0 || (form < 0 && !may_shorten)
+      || instruction->mask == 0 || made->nfixes > 1)
+    return false;
+  if (made->nfixes == 1)
+    {
+      fixup = made->fixes[0].fixup;
+      if (isa_tables.fixups[fixup].relocation >= 0)
+	return false;
+      open = isa_insert (isa_tables.fixups[fixup].field, 0, ~(uint64_t) 0);
+    }
+  form = isa_tables.shorts.shorten (made->word, open, form, &word);
+  if (form < 0)
+    return false;
+  if (fixup < 0)
+    {
+      dwarf2_emit_insn (0);
+      where = frag_more (ISA_SHORT_BYTES);
+      md_number_to_chars (where, word, ISA_SHORT_BYTES);
+    }
+  else
+    {
+      /* The long one, until it is clear.  */
+      const expressionS *e = &made->fixes[0].expression;
+      bool simple = e->X_op == O_symbol;
+
+      dwarf2_emit_insn (0);
+      where = frag_more (0);
+      md_number_to_chars (where, made->word, ISA_INSN_BYTES);
+      frag_var (rs_machine_dependent, ISA_INSN_BYTES, ISA_SHORT_BYTES,
+		JUMP_SUBTYPE (form, fixup, 0),
+		simple ? e->X_add_symbol : make_expr_symbol (e),
+		simple ? e->X_add_number : 0, where);
+    }
+  return true;
+}
+
 static void
 emit (const struct isa_form *form, struct made *made, symbolS **labels)
 {
-  record_alignment (now_seg, ffs (ISA_INSN_BYTES) - 1);
+  record_alignment (now_seg, ffs (ISA_CODE_UNIT) - 1);
   for (unsigned s = 0; s < form->nsteps; s++)
     {
       const struct isa_instruction *insn
@@ -753,6 +854,10 @@ emit (const struct isa_form *form, struct made *made, symbolS **labels)
 	  S_SET_SEGMENT (labels[s], now_seg);
 	  S_SET_VALUE (labels[s], frag_now_fix ());
 	}
+      if (emit_short (&made[s], insn, form->short_form))
+	continue;
+      if (form->short_form >= 0)
+	as_bad (_("these operands do not fit a short instruction"));
       where = frag_more (ISA_INSN_BYTES);
       md_number_to_chars (where, made[s].word, ISA_INSN_BYTES);
       if (insn->legal && !insn->legal (made[s].word))
@@ -841,6 +946,106 @@ md_assemble (char *text)
 	best = failure;
     }
   as_bad ("%s: `%s'", best.message, text);
+}
+
+/*** Jumps that may be short.  ***/
+
+/* The bits of short jump FRAG for DISTANCE; false if they do not fit.  */
+
+static bool
+short_distance (const fragS *frag, offsetT distance, unsigned *bits)
+{
+  const struct isa_fixup *fixup
+    = &isa_tables.fixups[JUMP_FIXUP (frag->fr_subtype)];
+  uint64_t field;
+
+  return (isa_fits (fixup->field, fixup->shift, fixup->is_signed, distance,
+		    &field)
+	  && isa_tables.shorts.bits (JUMP_FORM (frag->fr_subtype),
+				     isa_insert (fixup->field, 0, field),
+				     isa_insert (fixup->field, 0,
+						 ~(uint64_t) 0), bits));
+}
+
+static int
+jump_size (const fragS *frag)
+{
+  return JUMP_IS_LONG (frag->fr_subtype) ? ISA_INSN_BYTES : ISA_SHORT_BYTES;
+}
+
+/* It begins short, unless a relocation is needed.  */
+
+int
+md_estimate_size_before_relax (fragS *frag, segT seg)
+{
+  if (S_GET_SEGMENT (frag->fr_symbol) != seg
+      || S_FORCE_RELOC (frag->fr_symbol, true))
+    frag->fr_subtype |= 1;
+  return frag->fr_var = jump_size (frag);
+}
+
+/* It never becomes short again, so this comes to an end.  */
+
+long
+isa_relax_frag (segT seg ATTRIBUTE_UNUSED, fragS *frag, long stretch)
+{
+  int before = jump_size (frag);
+  addressT target, address = frag->fr_address + frag->fr_fix;
+  fragS *to;
+  unsigned bits;
+
+  if (JUMP_IS_LONG (frag->fr_subtype))
+    return 0;
+  to = symbol_get_frag (frag->fr_symbol);
+  target = S_GET_VALUE (frag->fr_symbol) + frag->fr_offset;
+  /* As relax_frag does: what is not reached yet in this pass moves as we did,
+     but for an alignment before it.  */
+  if (stretch != 0 && to->relax_marker != frag->relax_marker)
+    {
+      if (stretch < 0 || to->region == frag->region)
+	target += stretch;
+      else if (target < address)
+	return 0;
+    }
+  if (!short_distance (frag, target - address, &bits))
+    frag->fr_subtype |= 1;
+  frag->fr_var = jump_size (frag);
+  return frag->fr_var - before;
+}
+
+void
+md_convert_frag (bfd *abfd ATTRIBUTE_UNUSED, segT seg ATTRIBUTE_UNUSED,
+		 fragS *frag)
+{
+  char *where = frag->fr_opcode;
+  uint64_t word = bfd_get_bits (where, 8 * ISA_INSN_BYTES, false);
+  int form = JUMP_FORM (frag->fr_subtype);
+  int fixup = JUMP_FIXUP (frag->fr_subtype);
+  unsigned made, bits;
+
+  if (JUMP_IS_LONG (frag->fr_subtype))
+    {
+      fixS *fix = fix_new (frag, where - frag->fr_literal, ISA_INSN_BYTES,
+			   frag->fr_symbol, frag->fr_offset, true,
+			   (bfd_reloc_code_real_type) (BFD_RELOC_UNUSED + 1
+						       + fixup));
+      fix->fx_file = frag->fr_file;
+      fix->fx_line = frag->fr_line;
+      fix->fx_no_overflow = 1;
+    }
+  else
+    {
+      if (isa_tables.shorts.shorten
+	    (word, isa_insert (isa_tables.fixups[fixup].field, 0,
+			       ~(uint64_t) 0), form, &made) < 0
+	  || !short_distance (frag,
+			      (S_GET_VALUE (frag->fr_symbol) + frag->fr_offset
+			       - frag->fr_address - frag->fr_fix), &bits))
+	abort ();
+      md_number_to_chars (where, made | bits, ISA_SHORT_BYTES);
+    }
+  frag->fr_fix += jump_size (frag);
+  frag->fr_var = 0;
 }
 
 /*** Fixups.  ***/
@@ -1001,9 +1206,19 @@ isa_handle_align (fragS *frag)
   if (frag->fr_type != rs_align_code)
     return;
   count = frag->fr_next->fr_address - frag->fr_address - frag->fr_fix;
-  odd = count % ISA_INSN_BYTES;
+  odd = count % ISA_CODE_UNIT;
   where = frag->fr_literal + frag->fr_fix;
   memset (where, 0, odd);
+  if (ISA_SHORT_BYTES && (count - odd) % ISA_INSN_BYTES != 0)
+    {
+      unsigned word = 0;
+
+      if (isa_tables.shorts.shorten (ISA_NOP, 0, -1, &word) < 0)
+	as_bad_where (frag->fr_file, frag->fr_line,
+		      _("there is no short `nop' for this gap"));
+      md_number_to_chars (where + odd, word, ISA_SHORT_BYTES);
+      odd += ISA_SHORT_BYTES;
+    }
   md_number_to_chars (where + odd, ISA_NOP, ISA_INSN_BYTES);
   if (!ISA_HAVE_NOP && count > odd)
     as_bad_where (frag->fr_file, frag->fr_line,

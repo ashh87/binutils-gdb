@@ -94,22 +94,53 @@ print_insn_isa (bfd_vma pc, disassemble_info *info)
   bfd_byte buffer[8];
   uint64_t word = 0;
   int status, found;
+  unsigned length = ISA_CODE_UNIT;
 
-  info->bytes_per_chunk = ISA_INSN_BYTES;
   info->bytes_per_line = ISA_INSN_BYTES;
   info->display_endian = BFD_ENDIAN_LITTLE;
-  status = info->read_memory_func (pc, buffer, ISA_INSN_BYTES, info);
+  status = info->read_memory_func (pc, buffer, length, info);
+  if (status == 0 && ISA_SHORT_BYTES)
+    {
+      for (unsigned i = 0; i < length; i++)
+	word |= (uint64_t) buffer[i] << (8 * i);
+      if (isa_tables.shorts.is_long (word))
+	{
+	  length = ISA_INSN_BYTES;
+	  status = info->read_memory_func (pc, buffer, length, info);
+	}
+    }
   if (status != 0)
     {
       info->memory_error_func (status, pc, info);
       return -1;
     }
-  for (unsigned i = 0; i < ISA_INSN_BYTES; i++)
+  info->bytes_per_chunk = length;
+  word = 0;
+  for (unsigned i = 0; i < length; i++)
     word |= (uint64_t) buffer[i] << (8 * i);
 
   info->insn_info_valid = 1;
   info->insn_type = dis_nonbranch;
-  found = isa_find (word);
+  if (length == ISA_INSN_BYTES)
+    found = isa_find (word);
+  else
+    {
+      uint64_t whole;
+
+      found = -1;
+      if (isa_tables.shorts.expand (word, &whole))
+	found = isa_find (whole);
+      if (found < 0)
+	{
+	  info->insn_type = dis_noninsn;
+	  info->fprintf_styled_func (info->stream,
+				     dis_style_assembler_directive, ".2byte\t");
+	  info->fprintf_styled_func (info->stream, dis_style_immediate,
+				     "0x%04x", (unsigned) word);
+	  return length;
+	}
+      word = whole;
+    }
   if (found < 0)
     {
       info->insn_type = dis_noninsn;
@@ -153,5 +184,5 @@ print_insn_isa (bfd_vma pc, disassemble_info *info)
 	   bits < isa_tables.files[place->file].size
 	   ? isa_tables.files[place->file].names[bits] : "?");
     }
-  return ISA_INSN_BYTES;
+  return length;
 }
