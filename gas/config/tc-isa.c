@@ -820,7 +820,7 @@ opposite (uint64_t word)
 {
   for (unsigned i = 0; i < isa_tables.nlong_branches; i++)
     {
-      const struct isa_long_branch *branch = &isa_tables.long_branches[i];
+      const struct isa_variant *branch = &isa_tables.long_branches[i];
       const struct isa_instruction *insn
 	= &isa_tables.instructions[branch->instruction];
 

@@ -222,8 +222,8 @@ struct isa_direct_jump
   unsigned fixup;		/* Of the direct one.  */
 };
 
-/* A branch, and what makes the opposite one of it.  */
-struct isa_long_branch
+/* What makes another instruction of one.  */
+struct isa_variant
 {
   unsigned instruction;
   uint64_t flip;		/* These bits.  */
@@ -266,10 +266,13 @@ struct isa_tables
   const struct isa_direct_jump *direct_jumps;
   unsigned ndirect_jumps;
   /* If a branch does not reach so far, the opposite one over this jump.  */
-  const struct isa_long_branch *long_branches;
+  const struct isa_variant *long_branches;
   unsigned nlong_branches;
   uint64_t long_jump;		/* Its word.  */
   unsigned branch_fixup, jump_fixup;
+  /* The upper part of a distance becomes that of an address.  */
+  const struct isa_variant *uppers;
+  unsigned nuppers;
   const struct isa_field *fields;
   unsigned nfields;
   struct isa_short_forms shorts;

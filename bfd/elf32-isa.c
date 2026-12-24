@@ -842,6 +842,48 @@ isa_jump_directly (bfd *abfd, bfd_byte *where, bfd_vma here, bfd_vma target)
   return false;
 }
 
+/* Whether two instructions make VALUE, if RELOCATION is for one of them.  With
+   longer addresses the upper part, that is the one with the highest bit, has to
+   be near.  */
+
+static bool
+isa_reaches (const struct isa_relocation *relocation, unsigned field,
+	     bfd_vma value)
+{
+  if (relocation->width < ISA_ADDRESS_BITS && !relocation->is_paired)
+    {
+      uint64_t top = 1ull << (relocation->width - 1);
+      unsigned width = isa_tables.fields[field].width;
+      uint64_t part = 1ull << (relocation->width - width);
+      uint64_t rest
+	= value - isa_decode (width, relocation->width - width, true,
+			      relocation->compute (value));
+
+      if (relocation->compute (top) != relocation->compute (0))
+	return rest + part < 2 * part;
+    }
+  return true;
+}
+
+/* Whether relocation TYPE at HERE, for the distance to VALUE, reaches it only as
+   an address: a number for which a linker script has a name, or that of a
+   function that is not there, from code that is far from 0.  */
+
+static bool
+isa_is_absolute (struct bfd_link_info *info, unsigned type, bfd_vma value,
+		 bfd_vma here)
+{
+  const struct isa_relocation *relocation = isa_relocation_of (type);
+  unsigned field;
+
+  if (isa_tables.nuppers == 0 || bfd_link_pic (info) || relocation == NULL
+      || !relocation->is_relative || relocation->is_got)
+    return false;
+  field = isa_tables.fixups[isa_fixup_of[type]].field;
+  return (!isa_reaches (relocation, field, value - here)
+	  && isa_reaches (relocation, field, value));
+}
+
 static int
 isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 		      asection *input_section, bfd_byte *contents,
@@ -1051,26 +1093,35 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 			   && isa_jump_directly (input_bfd, where, here,
 						 targets[pair - relocs]))
 		    continue;
+		  else if (isa_is_absolute (info, ELF_R_TYPE (pair->r_info),
+					    targets[pair - relocs],
+					    value - rel->r_addend))
+		    value = targets[pair - relocs];
 		  else
 		    value = targets[pair - relocs] - (value - rel->r_addend);
+		}
+	      else if (isa_is_absolute (info, type, value, here))
+		{
+		  uint64_t word = isa_get (input_bfd, howto->size, where);
+
+		  overflow = true;
+		  for (unsigned i = 0; i < isa_tables.nuppers; i++)
+		    {
+		      const struct isa_variant *upper = &isa_tables.uppers[i];
+		      const struct isa_instruction *from
+			= &isa_tables.instructions[upper->instruction];
+
+		      if ((word & from->mask) != from->match)
+			continue;
+		      isa_put (input_bfd, howto->size, word ^ upper->flip, where);
+		      overflow = false;
+		      break;
+		    }
 		}
 	      else if (relocation->is_relative || relocation->is_got)
 		value -= here;
 	      bits = relocation->compute (value);
-	      /* Longer addresses than what two instructions make: the upper
-		 part, that is the one with the highest bit, has to be near.  */
-	      if (relocation->width < ISA_ADDRESS_BITS && !relocation->is_paired)
-		{
-		  uint64_t top = 1ull << (relocation->width - 1);
-		  unsigned width = isa_tables.fields[fixup->field].width;
-		  uint64_t part = 1ull << (relocation->width - width);
-		  uint64_t rest
-		    = value - isa_decode (width, relocation->width - width,
-					  true, bits);
-
-		  if (relocation->compute (top) != relocation->compute (0))
-		    overflow = rest + part >= 2 * part;
-		}
+	      overflow |= !isa_reaches (relocation, fixup->field, value);
 	    }
 	  if (wrong == NULL && !overflow)
 	    isa_put (input_bfd, howto->size,
