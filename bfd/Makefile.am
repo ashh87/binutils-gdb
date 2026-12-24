@@ -562,6 +562,7 @@ BFD64_BACKENDS = \
 	elf64-hppa.lo \
 	elf64-ia64-vms.lo \
 	elf64-ia64.lo \
+	elf64-isa.lo \
 	elf64-kvx.lo \
 	elf64-loongarch.lo \
 	elf64-mips.lo \
@@ -613,6 +614,7 @@ BFD64_BACKENDS_CFILES = \
 	elf64-bpf.c \
 	elf64-gen.c \
 	elf64-hppa.c \
+	elf64-isa.c \
 	elf64-ia64-vms.c \
 	elf64-mips.c \
 	elf64-mmix.c \

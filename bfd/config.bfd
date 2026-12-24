@@ -687,6 +687,10 @@ case "${targ}" in
   isa-*-elf | isa-*-linux*)
     targ_defvec=isa_elf32_vec
     ;;
+  # For targmatch.h, which has only what was chosen: that is done below.
+  isa-*-elf | isa-*-linux*)
+    targ_defvec=isa_elf64_vec
+    ;;
 
   lm32-*-elf | lm32-*-rtems*)
     targ_defvec=lm32_elf32_vec
@@ -1432,6 +1436,14 @@ case "${targ}" in
     echo 1>&2 "*** BFD does not support target ${targ}."
     echo 1>&2 "*** Look in bfd/config.bfd for supported targets."
     exit 1
+    ;;
+esac
+
+# configure --with-isa-bits=64: the size of an address in the description.
+case "${targ_defvec}${with_isa_bits}" in
+  isa_elf32_vec64)
+    targ_defvec=isa_elf64_vec
+    want64=true
     ;;
 esac
 

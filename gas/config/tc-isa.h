@@ -22,7 +22,7 @@
 #define TC_ISA 1
 #define TARGET_BYTES_BIG_ENDIAN 0
 #define TARGET_ARCH bfd_arch_isa
-#define TARGET_FORMAT "elf32-isa"
+#define TARGET_FORMAT (ISA_ADDRESS_BITS == 64 ? "elf64-isa" : "elf32-isa")
 #define WORKING_DOT_WORD 1
 #define LOCAL_LABELS_FB 1
 
@@ -33,7 +33,8 @@
 #define md_section_align(seg, size) (size)
 #define md_number_to_chars number_to_chars_littleendian
 
-/* Jumps to a symbol are short where that is near.  */
+/* Jumps to a symbol are short where that is near, and branches of two
+   instructions where it is far.  */
 extern long isa_relax_frag (segT, struct frag *, long);
 #define md_relax_frag(SEG, FRAG, STRETCH) isa_relax_frag (SEG, FRAG, STRETCH)
 
@@ -76,7 +77,7 @@ extern void isa_handle_align (struct frag *);
 #if ISA_STACK_POINTER >= 0
 #define TARGET_USE_CFIPOP 1
 #define DWARF2_DEFAULT_RETURN_COLUMN ISA_RETURN_ADDRESS
-#define DWARF2_CIE_DATA_ALIGNMENT (-4)
+#define DWARF2_CIE_DATA_ALIGNMENT (-ISA_ADDRESS_BITS / 8)
 extern void isa_cfi_frame_initial_instructions (void);
 #define tc_cfi_frame_initial_instructions isa_cfi_frame_initial_instructions
 extern int isa_regname_to_dw2regnum (char *);

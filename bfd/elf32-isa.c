@@ -29,6 +29,33 @@
 #include "opcode/isa.h"
 #include "isa-tables.h"
 
+/* elf64-isa.c is this file too, with another size.  */
+#ifndef ISA_ELF_BITS
+#define ISA_ELF_BITS 32
+#endif
+#if ISA_ELF_BITS == 64
+#define ELF_R_SYM ELF64_R_SYM
+#define ELF_R_TYPE ELF64_R_TYPE
+#define ELF_R_INFO(sym, type) ELF64_R_INFO ((bfd_vma) (sym), type)
+#define Elf_External_Rela Elf64_External_Rela
+#else
+#define ELF_R_SYM ELF32_R_SYM
+#define ELF_R_TYPE ELF32_R_TYPE
+#define ELF_R_INFO ELF32_R_INFO
+#define Elf_External_Rela Elf32_External_Rela
+#endif
+/* Bytes of an address.  */
+#define ISA_WORD (ISA_ADDRESS_BITS / 8)
+
+/* VALUE as an address, or the distance between two: these wrap around.  */
+
+static inline int64_t
+isa_address (uint64_t value)
+{
+  return isa_decode (ISA_ADDRESS_BITS, 0, true,
+		     value & (~0ull >> (64 - ISA_ADDRESS_BITS)));
+}
+
 #define ISA_RELOCS 256
 
 static struct reloc_howto_struct isa_howtos[ISA_RELOCS];
@@ -166,7 +193,7 @@ isa_reloc_name_lookup (bfd *abfd ATTRIBUTE_UNUSED, const char *name)
 static bool
 isa_info_to_howto (bfd *abfd, arelent *cache, Elf_Internal_Rela *dst)
 {
-  unsigned type = ELF32_R_TYPE (dst->r_info);
+  unsigned type = ELF_R_TYPE (dst->r_info);
 
   cache->howto = isa_howto (type);
   if (cache->howto == NULL)
@@ -199,7 +226,7 @@ isa_relocation_of (unsigned type)
 /* The program that loads others, unless the compiler names one.  */
 #define ISA_INTERPRETER "/lib/ld.so.1"
 
-/* The number of what a loader does to 32 bits of data, or 0: put a symbol's address
+/* The number of what a loader does to a word of data, or 0: put a symbol's address
    there, that of a place in this file, or the distance of a variable from the
    thread pointer.  */
 
@@ -209,7 +236,7 @@ isa_dynamic_type (enum isa_data_kind what)
   for (unsigned i = 0; i < isa_tables.ndata_relocations; i++)
     {
       const struct isa_data_relocation *data = &isa_tables.data_relocations[i];
-      if (data->bits == 32 && data->kind == what)
+      if (data->bits == ISA_ADDRESS_BITS && data->kind == what)
 	return data->elf_type;
     }
   return 0;
@@ -278,6 +305,19 @@ isa_is_address (unsigned type)
   return type != 0 && type == isa_dynamic_type (ISA_DATA_ADDRESS);
 }
 
+/* Is TYPE one of the two for the distance between two symbols?  */
+
+static bool
+isa_is_part (unsigned type)
+{
+  enum isa_data_kind kind;
+
+  if (isa_data_of[type] < 0)
+    return false;
+  kind = isa_tables.data_relocations[isa_data_of[type]].kind;
+  return kind == ISA_DATA_SUM || kind == ISA_DATA_DIFFERENCE;
+}
+
 /* Is the address of H only known when the program is loaded?  */
 
 static bool
@@ -343,8 +383,8 @@ isa_check_relocs (bfd *abfd, struct bfd_link_info *info, asection *sec,
   for (const Elf_Internal_Rela *rel = relocs;
        rel < relocs + sec->reloc_count; rel++)
     {
-      unsigned long symndx = ELF32_R_SYM (rel->r_info);
-      unsigned type = ELF32_R_TYPE (rel->r_info);
+      unsigned long symndx = ELF_R_SYM (rel->r_info);
+      unsigned type = ELF_R_TYPE (rel->r_info);
       const struct isa_relocation *relocation = isa_relocation_of (type);
       struct elf_link_hash_entry *h = NULL;
       bool is_got = relocation != NULL && relocation->is_got;
@@ -458,20 +498,20 @@ isa_place_symbol (struct elf_link_hash_entry *h, void *data)
   if (h->got.refcount > 0)
     {
       h->got.offset = htab->sgot->size;
-      htab->sgot->size += 4;
+      htab->sgot->size += ISA_WORD;
       if (isa_entry_waits (info, h, h->type == STT_TLS))
-	htab->srelgot->size += sizeof (Elf32_External_Rela);
+	htab->srelgot->size += sizeof (Elf_External_Rela);
     }
   else
     h->got.offset = (bfd_vma) -1;
   if (isa_pair (h).refcount > 0)
     {
       isa_pair (h).offset = htab->sgot->size;
-      htab->sgot->size += 8;
+      htab->sgot->size += 2 * ISA_WORD;
       if (isa_is_elsewhere (info, h))
-	htab->srelgot->size += 2 * sizeof (Elf32_External_Rela);
+	htab->srelgot->size += 2 * sizeof (Elf_External_Rela);
       else if (bfd_link_dll (info))
-	htab->srelgot->size += sizeof (Elf32_External_Rela);
+	htab->srelgot->size += sizeof (Elf_External_Rela);
     }
   else
     isa_pair (h).offset = (bfd_vma) -1;
@@ -482,7 +522,7 @@ isa_place_symbol (struct elf_link_hash_entry *h, void *data)
 	if (discarded_section (p->sec))
 	  continue;
 	elf_section_data (p->sec)->sreloc->size
-	  += p->count * sizeof (Elf32_External_Rela);
+	  += p->count * sizeof (Elf_External_Rela);
 	if ((p->sec->output_section->flags & SEC_READONLY) != 0)
 	  info->flags |= DF_TEXTREL;
       }
@@ -519,7 +559,7 @@ isa_late_size_sections (struct bfd_link_info *info)
 	    if (!discarded_section (p->sec) && p->count != 0)
 	      {
 		elf_section_data (p->sec)->sreloc->size
-		  += p->count * sizeof (Elf32_External_Rela);
+		  += p->count * sizeof (Elf_External_Rela);
 		if ((p->sec->output_section->flags & SEC_READONLY) != 0)
 		  info->flags |= DF_TEXTREL;
 	      }
@@ -529,14 +569,14 @@ isa_late_size_sections (struct bfd_link_info *info)
 	if (local[i] > 0)
 	  {
 	    local[i] = htab->sgot->size;
-	    htab->sgot->size += 4;
+	    htab->sgot->size += ISA_WORD;
 	    Elf_Internal_Sym *sym
 	      = bfd_sym_from_r_symndx (&htab->sym_cache, ibfd, i);
 	    if (sym == NULL)
 	      return false;
 	    if (isa_entry_waits (info, NULL,
 				 ELF_ST_TYPE (sym->st_info) == STT_TLS))
-	      htab->srelgot->size += sizeof (Elf32_External_Rela);
+	      htab->srelgot->size += sizeof (Elf_External_Rela);
 	  }
 	else
 	  local[i] = -1;
@@ -545,9 +585,9 @@ isa_late_size_sections (struct bfd_link_info *info)
 	if (local[i] > 0)
 	  {
 	    local[i] = htab->sgot->size;
-	    htab->sgot->size += 8;
+	    htab->sgot->size += 2 * ISA_WORD;
 	    if (bfd_link_dll (info))
-	      htab->srelgot->size += sizeof (Elf32_External_Rela);
+	      htab->srelgot->size += sizeof (Elf_External_Rela);
 	  }
 	else
 	  local[i] = -1;
@@ -611,7 +651,7 @@ isa_reloc_type_class (const struct bfd_link_info *info ATTRIBUTE_UNUSED,
 		      const asection *sec ATTRIBUTE_UNUSED,
 		      const Elf_Internal_Rela *rel)
 {
-  return (ELF32_R_TYPE (rel->r_info) == isa_dynamic_type (ISA_DATA_LOADED)
+  return (ELF_R_TYPE (rel->r_info) == isa_dynamic_type (ISA_DATA_LOADED)
 	  ? reloc_class_relative : reloc_class_normal);
 }
 
@@ -633,12 +673,33 @@ isa_load_later (struct bfd_link_info *info, asection *sreloc, bfd_vma where,
       return false;
     }
   rel.r_offset = where;
-  rel.r_info = ELF32_R_INFO (h != NULL ? h->dynindx : 0, type);
+  rel.r_info = ELF_R_INFO (h != NULL ? h->dynindx : 0, type);
   rel.r_addend = value;
-  BFD_ASSERT ((sreloc->reloc_count + 1) * sizeof (Elf32_External_Rela)
+  BFD_ASSERT ((sreloc->reloc_count + 1) * sizeof (Elf_External_Rela)
 	      <= sreloc->size);
   _bfd_elf_append_rela (info->output_bfd, sreloc, &rel);
   return true;
+}
+
+static bfd_vma
+isa_get (bfd *abfd, unsigned bytes, bfd_byte *where)
+{
+  return bytes == 1 ? bfd_get_8 (abfd, where)
+	 : bytes == 2 ? bfd_get_16 (abfd, where)
+	 : bytes == 4 ? bfd_get_32 (abfd, where) : bfd_get_64 (abfd, where);
+}
+
+static void
+isa_put (bfd *abfd, unsigned bytes, bfd_vma value, bfd_byte *where)
+{
+  if (bytes == 1)
+    bfd_put_8 (abfd, value, where);
+  else if (bytes == 2)
+    bfd_put_16 (abfd, value, where);
+  else if (bytes == 4)
+    bfd_put_32 (abfd, value, where);
+  else
+    bfd_put_64 (abfd, value, where);
 }
 
 /* How far VALUE is from the thread pointer, which is at the start of the
@@ -677,7 +738,8 @@ isa_got_entry (struct bfd_link_info *info, bfd *input_bfd,
 	*ok &= isa_load_later (info, sreloc, entry,
 			       is_thread ? ISA_DATA_THREAD : ISA_DATA_LOADED, NULL, value);
       else
-	bfd_put_32 (info->output_bfd, value, got->contents + (*offset & ~1));
+	isa_put (info->output_bfd, ISA_WORD, value,
+		 got->contents + (*offset & ~1));
     }
   return entry;
 }
@@ -705,15 +767,15 @@ isa_got_pair (struct bfd_link_info *info, bfd *input_bfd,
   if (isa_is_elsewhere (info, h))
     {
       *ok &= isa_load_later (info, sreloc, entry, ISA_DATA_FILE, h, 0);
-      *ok &= isa_load_later (info, sreloc, entry + 4, ISA_DATA_PLACE, h, 0);
+      *ok &= isa_load_later (info, sreloc, entry + ISA_WORD, ISA_DATA_PLACE, h, 0);
       return entry;
     }
   if (bfd_link_dll (info))
     *ok &= isa_load_later (info, sreloc, entry, ISA_DATA_FILE, NULL, 0);
   else
-    bfd_put_32 (info->output_bfd, 1, where);
-  bfd_put_32 (info->output_bfd, isa_thread_offset (info, value) - ISA_ELF_BIAS,
-	      where + 4);
+    isa_put (info->output_bfd, ISA_WORD, 1, where);
+  isa_put (info->output_bfd, ISA_WORD,
+	   isa_thread_offset (info, value) - ISA_ELF_BIAS, where + ISA_WORD);
   return entry;
 }
 
@@ -741,33 +803,12 @@ isa_find_pair (Elf_Internal_Rela *relocs, unsigned count, bfd_vma offset)
 
       if (rel->r_offset != offset)
 	continue;
-      relocation = isa_relocation_of (ELF32_R_TYPE (rel->r_info));
+      relocation = isa_relocation_of (ELF_R_TYPE (rel->r_info));
       if (relocation != NULL && !relocation->is_paired
 	  && (relocation->is_relative || relocation->is_got))
 	return rel;
     }
   return NULL;
-}
-
-static bfd_vma
-isa_get (bfd *abfd, unsigned bytes, bfd_byte *where)
-{
-  return bytes == 1 ? bfd_get_8 (abfd, where)
-	 : bytes == 2 ? bfd_get_16 (abfd, where)
-	 : bytes == 4 ? bfd_get_32 (abfd, where) : bfd_get_64 (abfd, where);
-}
-
-static void
-isa_put (bfd *abfd, unsigned bytes, bfd_vma value, bfd_byte *where)
-{
-  if (bytes == 1)
-    bfd_put_8 (abfd, value, where);
-  else if (bytes == 2)
-    bfd_put_16 (abfd, value, where);
-  else if (bytes == 4)
-    bfd_put_32 (abfd, value, where);
-  else
-    bfd_put_64 (abfd, value, where);
 }
 
 /* If the instruction at WHERE jumps to TARGET through a register, and that is
@@ -789,8 +830,7 @@ isa_jump_directly (bfd *abfd, bfd_byte *where, bfd_vma here, bfd_vma target)
 
       if ((word & from->mask) != from->match
 	  || !isa_fits (fixup->field, fixup->shift, fixup->is_signed,
-			isa_decode (32, 0, true,
-				    (target - here) & 0xffffffff), &bits))
+			isa_address (target - here), &bits))
 	continue;
       word = isa_insert (jump->to, to->match, isa_extract (jump->from, word));
       word = isa_insert (fixup->field, word, bits);
@@ -828,8 +868,8 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 
   for (Elf_Internal_Rela *rel = relocs; rel < relend; rel++)
     {
-      unsigned type = ELF32_R_TYPE (rel->r_info);
-      unsigned long symndx = ELF32_R_SYM (rel->r_info);
+      unsigned type = ELF_R_TYPE (rel->r_info);
+      unsigned long symndx = ELF_R_SYM (rel->r_info);
       reloc_howto_type *howto = isa_howto (type);
       const struct isa_relocation *relocation = isa_relocation_of (type);
       struct elf_link_hash_entry *h = NULL;
@@ -873,10 +913,11 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
       else if ((input_section->flags & SEC_ALLOC) != 0)
 	{
 	  /* Only the table and data can wait for the loader, and what is the same
-	     wherever the file is.  */
+	     wherever the file is.  So is the distance between two symbols, whose
+	     addresses are added and subtracted.  */
 	  bool is_absolute
 	    = (isa_data_of[type] >= 0
-	       ? !howto->pc_relative
+	       ? !howto->pc_relative && !isa_is_part (type)
 	       : (relocation != NULL && !relocation->is_relative
 		  && !relocation->is_thread));
 	  const char *wrong = NULL;
@@ -912,7 +953,7 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 
   for (Elf_Internal_Rela *rel = relocs; rel < relend; rel++)
     {
-      unsigned type = ELF32_R_TYPE (rel->r_info);
+      unsigned type = ELF_R_TYPE (rel->r_info);
       reloc_howto_type *howto = isa_howto (type);
       const struct isa_relocation *relocation = isa_relocation_of (type);
       bfd_vma value = targets[rel - relocs];
@@ -936,14 +977,13 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 	  if (kind == ISA_DATA_SUM || kind == ISA_DATA_DIFFERENCE)
 	    {
 	      bfd_vma old = isa_get (input_bfd, howto->size, where);
-	      value &= 0xffffffff;
 	      isa_put (input_bfd, howto->size,
 		       kind == ISA_DATA_SUM ? old + value : old - value, where);
 	      continue;
 	    }
 	  if (isa_is_address (type) && (input_section->flags & SEC_ALLOC) != 0)
 	    {
-	      unsigned long symndx = ELF32_R_SYM (rel->r_info);
+	      unsigned long symndx = ELF_R_SYM (rel->r_info);
 	      struct elf_link_hash_entry *h
 		= (symndx < symtab_hdr->sh_info ? NULL
 		   : sym_hashes[symndx - symtab_hdr->sh_info]);
@@ -971,16 +1011,15 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 	    }
 	  if (howto->pc_relative)
 	    value -= here;
-	  /* Addresses have 32 bits, and are the same modulo that.  */
-	  if (bits < 32)
+	  if (bits < ISA_ADDRESS_BITS)
 	    {
-	      int64_t is = isa_decode (32, 0, true, value & 0xffffffff);
+	      int64_t is = isa_address (value);
 	      overflow = is < -(1ll << (bits - 1)) || is >= 1ll << bits;
 	    }
-	  else if (bits > 32)
+	  else if (bits > ISA_ADDRESS_BITS)
 	    value = (howto->pc_relative
-		     ? (bfd_vma) isa_decode (32, 0, true, value & 0xffffffff)
-		     : value & 0xffffffff);
+		     ? (bfd_vma) isa_address (value)
+		     : value & (~0ull >> (64 - ISA_ADDRESS_BITS)));
 	  isa_put (input_bfd, howto->size, value, where);
 	}
       else
@@ -991,9 +1030,7 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 
 	  if (relocation == NULL)
 	    overflow = !isa_fits (fixup->field, fixup->shift, fixup->is_signed,
-				  isa_decode (32, 0, true,
-					      (value - here) & 0xffffffff),
-				  &bits);
+				  isa_address (value - here), &bits);
 	  else
 	    {
 	      if (relocation->is_thread && !relocation->is_got)
@@ -1009,7 +1046,7 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 		    wrong = _("nothing at the symbol gives the other part of"
 			      " this address");
 		  else if (info->disable_target_specific_optimizations <= 1
-			   && !isa_relocation_of (ELF32_R_TYPE
+			   && !isa_relocation_of (ELF_R_TYPE
 						  (pair->r_info))->is_got
 			   && isa_jump_directly (input_bfd, where, here,
 						 targets[pair - relocs]))
@@ -1020,6 +1057,20 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 	      else if (relocation->is_relative || relocation->is_got)
 		value -= here;
 	      bits = relocation->compute (value);
+	      /* Longer addresses than what two instructions make: the upper
+		 part, that is the one with the highest bit, has to be near.  */
+	      if (relocation->width < ISA_ADDRESS_BITS && !relocation->is_paired)
+		{
+		  uint64_t top = 1ull << (relocation->width - 1);
+		  unsigned width = isa_tables.fields[fixup->field].width;
+		  uint64_t part = 1ull << (relocation->width - width);
+		  uint64_t rest
+		    = value - isa_decode (width, relocation->width - width,
+					  true, bits);
+
+		  if (relocation->compute (top) != relocation->compute (0))
+		    overflow = rest + part >= 2 * part;
+		}
 	    }
 	  if (wrong == NULL && !overflow)
 	    isa_put (input_bfd, howto->size,
@@ -1036,7 +1087,7 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 	}
       if (overflow)
 	{
-	  unsigned long symndx = ELF32_R_SYM (rel->r_info);
+	  unsigned long symndx = ELF_R_SYM (rel->r_info);
 	  struct elf_link_hash_entry *h = NULL;
 	  const char *name = NULL;
 
@@ -1094,8 +1145,13 @@ isa_merge_private_bfd_data (bfd *ibfd, struct bfd_link_info *info)
 #define ELF_MACHINE_CODE	ISA_ELF_MACHINE
 #define ELF_MAXPAGESIZE		0x1000
 
+#if ISA_ELF_BITS == 64
+#define TARGET_LITTLE_SYM	isa_elf64_vec
+#define TARGET_LITTLE_NAME	"elf64-isa"
+#else
 #define TARGET_LITTLE_SYM	isa_elf32_vec
 #define TARGET_LITTLE_NAME	"elf32-isa"
+#endif
 
 #define elf_info_to_howto_rel			NULL
 #define elf_info_to_howto			isa_info_to_howto
@@ -1124,4 +1180,13 @@ isa_merge_private_bfd_data (bfd *ibfd, struct bfd_link_info *info)
 #define bfd_elf32_bfd_reloc_name_lookup		isa_reloc_name_lookup
 #define bfd_elf32_bfd_merge_private_bfd_data	isa_merge_private_bfd_data
 
+#define bfd_elf64_bfd_link_hash_table_create	isa_link_hash_table_create
+#define bfd_elf64_bfd_reloc_type_lookup		isa_reloc_type_lookup
+#define bfd_elf64_bfd_reloc_name_lookup		isa_reloc_name_lookup
+#define bfd_elf64_bfd_merge_private_bfd_data	isa_merge_private_bfd_data
+
+#if ISA_ELF_BITS == 64
+#include "elf64-target.h"
+#else
 #include "elf32-target.h"
+#endif

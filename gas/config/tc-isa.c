@@ -316,7 +316,8 @@ register_at (const char *s, const char **end)
 static int64_t
 wrapped (int64_t value)
 {
-  if (value >= (int64_t) 1 << 31 && value < (int64_t) 1 << 32)
+  if (ISA_ADDRESS_BITS == 32
+      && value >= (int64_t) 1 << 31 && value < (int64_t) 1 << 32)
     value -= (int64_t) 1 << 32;
   return value;
 }
@@ -541,6 +542,22 @@ ending_of (const struct isa_operand *operand)
   return NULL;
 }
 
+/* The operands as the functions of FORM take them, for the caller to free.  */
+
+static uint64_t *
+values_of (const struct isa_form *form, const struct given *given)
+{
+  uint64_t *values = XCNEWVEC (uint64_t, form->noperands + 1);
+
+  for (unsigned i = 0; i < form->noperands; i++)
+    if (form->operands[i].file >= 0)
+      values[i] = given[i].reg->index;
+    else if (given[i].is_number)
+      values[i] = (uint64_t) given[i].number
+		  & (~0ull >> (64 - form->operands[i].width));
+  return values;
+}
+
 /* If the operands at S are those of FORM, what they are.  */
 
 static bool
@@ -624,22 +641,16 @@ match (const struct isa_form *form, const char *s, struct given *given,
       return false;
     }
 
-  if (form->fits)
+  if (form->reads)
     {
-      uint64_t *values = XCNEWVEC (uint64_t, form->noperands + 1);
+      uint64_t *values = values_of (form, given);
       bool ok = true;
 
       for (unsigned i = 0; i < form->noperands && ok; i++)
-	{
-	  if (form->operands[i].file >= 0)
-	    values[i] = given[i].reg->index;
-	  else if (given[i].is_number)
-	    values[i] = (uint64_t) given[i].number
-			& (~0ull >> (64 - form->operands[i].width));
-	  else if (form->reads >> i & 1)
-	    ok = fail (failure, s, _("expected a constant"));
-	}
-      if (ok && !form->fits (values))
+	if (form->operands[i].file < 0 && !given[i].is_number
+	    && (form->reads >> i & 1))
+	  ok = fail (failure, s, _("expected a constant"));
+      if (ok && form->fits && !form->fits (values))
 	ok = fail (failure, s, _("these operands do not fit together"));
       free (values);
       return ok;
@@ -674,7 +685,8 @@ add_fix (struct made *made, int fixup, const expressionS *e)
 
 static bool
 place (const struct isa_place *where, const struct isa_argument *argument,
-       const struct given *given, symbolS **labels, struct made *made,
+       const struct isa_form *form, const struct given *given,
+       symbolS **labels, struct made *made,
        struct failure *failure)
 {
   const struct given *from = &given[argument->parameter];
@@ -708,6 +720,15 @@ place (const struct isa_place *where, const struct isa_argument *argument,
       bits = ((uint64_t) from->number >> argument->low
 	      & (~0ull >> (64 - isa_tables.fields[number->field].width)));
       break;
+
+    case ISA_COMPUTED:
+      {
+	uint64_t *values = values_of (form, given);
+
+	bits = argument->compute (values);
+	free (values);
+	break;
+      }
 
     case ISA_PARAMETER:
       relocation = from->relocation;
@@ -774,20 +795,73 @@ build (const struct isa_form *form, const struct given *given,
       made[s].word = (insn->match & insn->mask) | step->extra;
       made[s].nfixes = 0;
       for (unsigned i = 0; i < step->narguments; i++)
-	if (!place (&insn->places[i], &step->arguments[i], given, labels,
-		    &made[s], failure))
+	if (!place (&insn->places[i], &step->arguments[i], form, given,
+		    labels, &made[s], failure))
 	  return false;
     }
   return true;
 }
 
 /* A jump whose length depends on the distance is in a frag of its own, with
-   these as its subtype.  */
-#define JUMP_SUBTYPE(FORM, FIXUP, IS_LONG) \
-  (((FORM) * isa_tables.nfixups + (FIXUP)) * 2 + (IS_LONG))
-#define JUMP_IS_LONG(SUBTYPE) (((SUBTYPE) & 1) != 0)
-#define JUMP_FIXUP(SUBTYPE) ((SUBTYPE) / 2 % isa_tables.nfixups)
-#define JUMP_FORM(SUBTYPE) ((SUBTYPE) / 2 / isa_tables.nfixups)
+   these as its subtype: the short form it may have, or -1, the fixup, and which
+   of them it is now.  A branch may be a FAR one: the opposite, over a jump.  */
+enum jump_size { SHORT, LONG, FAR, JUMP_SIZES };
+#define JUMP_SUBTYPE(FORM, FIXUP, SIZE) \
+  ((((FORM) + 1) * isa_tables.nfixups + (FIXUP)) * JUMP_SIZES + (SIZE))
+#define JUMP_SIZE(SUBTYPE) ((enum jump_size) ((SUBTYPE) % JUMP_SIZES))
+#define JUMP_FIXUP(SUBTYPE) ((SUBTYPE) / JUMP_SIZES % isa_tables.nfixups)
+#define JUMP_FORM(SUBTYPE) \
+  ((int) ((SUBTYPE) / JUMP_SIZES / isa_tables.nfixups) - 1)
+
+/* What makes branch WORD the opposite one, or 0 if it is no branch.  */
+
+static uint64_t
+opposite (uint64_t word)
+{
+  for (unsigned i = 0; i < isa_tables.nlong_branches; i++)
+    {
+      const struct isa_long_branch *branch = &isa_tables.long_branches[i];
+      const struct isa_instruction *insn
+	= &isa_tables.instructions[branch->instruction];
+
+      if ((word & insn->mask) == insn->match)
+	return branch->flip;
+    }
+  return 0;
+}
+
+/* The jump of MADE, whose size depends on the distance; it begins as SIZE.  */
+
+static void
+emit_jump (const struct made *made, int form, enum jump_size size)
+{
+  const expressionS *e = &made->fixes[0].expression;
+  bool simple = e->X_op == O_symbol;
+  char *where;
+
+  dwarf2_emit_insn (0);
+  frag_grow (2 * ISA_INSN_BYTES);
+  where = frag_more (0);
+  md_number_to_chars (where, made->word, ISA_INSN_BYTES);
+  frag_var (rs_machine_dependent, 2 * ISA_INSN_BYTES,
+	    size == SHORT ? ISA_SHORT_BYTES : ISA_INSN_BYTES,
+	    JUMP_SUBTYPE (form, made->fixes[0].fixup, size),
+	    simple ? e->X_add_symbol : make_expr_symbol (e),
+	    simple ? e->X_add_number : 0, where);
+}
+
+/* If the instruction in MADE is a branch, which may be far, put that there.  */
+
+static bool
+emit_branch (const struct made *made)
+{
+  if (made->nfixes != 1 || isa_tables.nlong_branches == 0
+      || made->fixes[0].fixup != (int) isa_tables.branch_fixup
+      || opposite (made->word) == 0)
+    return false;
+  emit_jump (made, -1, LONG);
+  return true;
+}
 
 /* If INSTRUCTION, which became MADE, can be short, put that there.  FORM as in
    the shorten function.  */
@@ -821,19 +895,7 @@ emit_short (const struct made *made, const struct isa_instruction *instruction,
       md_number_to_chars (where, word, ISA_SHORT_BYTES);
     }
   else
-    {
-      /* The long one, until it is clear.  */
-      const expressionS *e = &made->fixes[0].expression;
-      bool simple = e->X_op == O_symbol;
-
-      dwarf2_emit_insn (0);
-      where = frag_more (0);
-      md_number_to_chars (where, made->word, ISA_INSN_BYTES);
-      frag_var (rs_machine_dependent, ISA_INSN_BYTES, ISA_SHORT_BYTES,
-		JUMP_SUBTYPE (form, fixup, 0),
-		simple ? e->X_add_symbol : make_expr_symbol (e),
-		simple ? e->X_add_number : 0, where);
-    }
+    emit_jump (made, form, SHORT);
   return true;
 }
 
@@ -858,6 +920,8 @@ emit (const struct isa_form *form, struct made *made, symbolS **labels)
 	continue;
       if (form->short_form >= 0)
 	as_bad (_("these operands do not fit a short instruction"));
+      else if (emit_branch (&made[s]))
+	continue;
       where = frag_more (ISA_INSN_BYTES);
       md_number_to_chars (where, made[s].word, ISA_INSN_BYTES);
       if (insn->legal && !insn->legal (made[s].word))
@@ -948,7 +1012,7 @@ md_assemble (char *text)
   as_bad ("%s: `%s'", best.message, text);
 }
 
-/*** Jumps that may be short.  ***/
+/*** Jumps whose size depends on the distance.  ***/
 
 /* The bits of short jump FRAG for DISTANCE; false if they do not fit.  */
 
@@ -967,34 +1031,118 @@ short_distance (const fragS *frag, offsetT distance, unsigned *bits)
 						 ~(uint64_t) 0), bits));
 }
 
+/* The opposite of the branch in FRAG, over a jump: its size, and its bits in
+   WORD.  It is short if the branch itself may be.  */
+
+static int
+opposite_branch (const fragS *frag, uint64_t *word)
+{
+  const struct isa_fixup *fixup
+    = &isa_tables.fixups[JUMP_FIXUP (frag->fr_subtype)];
+  uint64_t over;
+  unsigned made;
+
+  *word = bfd_get_bits (frag->fr_opcode, 8 * ISA_INSN_BYTES, false);
+  *word ^= opposite (*word);
+  if (JUMP_FORM (frag->fr_subtype) >= 0
+      && isa_fits (fixup->field, fixup->shift, fixup->is_signed,
+		   ISA_SHORT_BYTES + ISA_INSN_BYTES, &over)
+      && isa_tables.shorts.shorten (isa_insert (fixup->field, *word, over), 0,
+				    -1, &made) >= 0)
+    {
+      *word = made;
+      return ISA_SHORT_BYTES;
+    }
+  if (!isa_fits (fixup->field, fixup->shift, fixup->is_signed,
+		 2 * ISA_INSN_BYTES, &over))
+    abort ();
+  *word = isa_insert (fixup->field, *word, over);
+  return ISA_INSN_BYTES;
+}
+
 static int
 jump_size (const fragS *frag)
 {
-  return JUMP_IS_LONG (frag->fr_subtype) ? ISA_INSN_BYTES : ISA_SHORT_BYTES;
+  uint64_t word;
+
+  switch (JUMP_SIZE (frag->fr_subtype))
+    {
+    case SHORT:
+      return ISA_SHORT_BYTES;
+    case LONG:
+      return ISA_INSN_BYTES;
+    default:
+      return opposite_branch (frag, &word) + ISA_INSN_BYTES;
+    }
 }
 
-/* It begins short, unless a relocation is needed.  */
+/* Is it a branch, which has the largest form too?  */
+
+static bool
+may_be_far (const fragS *frag)
+{
+  return (isa_tables.nlong_branches != 0
+	  && JUMP_FIXUP (frag->fr_subtype) == isa_tables.branch_fixup
+	  && opposite (bfd_get_bits (frag->fr_opcode, 8 * ISA_INSN_BYTES,
+				     false)) != 0);
+}
+
+/* Make the jump in FRAG larger until it reaches DISTANCE.  */
+
+static void
+grow_jump (fragS *frag, offsetT distance)
+{
+  const struct isa_fixup *fixup
+    = &isa_tables.fixups[JUMP_FIXUP (frag->fr_subtype)];
+  uint64_t field;
+  unsigned bits;
+
+  if (JUMP_SIZE (frag->fr_subtype) == SHORT
+      && !short_distance (frag, distance, &bits))
+    frag->fr_subtype += LONG - SHORT;
+  /* One to what is no multiple of its unit is an error in either form.  */
+  if (JUMP_SIZE (frag->fr_subtype) == LONG && may_be_far (frag)
+      && !isa_fits (fixup->field, fixup->shift, fixup->is_signed, distance,
+		    &field)
+      && (distance & (((offsetT) 1 << fixup->shift) - 1)) == 0)
+    frag->fr_subtype += FAR - LONG;
+}
+
+/* Is the distance to its target known here, unless the linker removes
+   something?  */
+
+static bool
+is_near_by (const fragS *frag, segT seg)
+{
+  return (S_GET_SEGMENT (frag->fr_symbol) == seg
+	  && !S_IS_WEAK (frag->fr_symbol));
+}
+
+/* It begins small, unless a relocation is needed.  */
 
 int
 md_estimate_size_before_relax (fragS *frag, segT seg)
 {
-  if (S_GET_SEGMENT (frag->fr_symbol) != seg
-      || S_FORCE_RELOC (frag->fr_symbol, true))
-    frag->fr_subtype |= 1;
+  /* Short ones have none.  */
+  if (JUMP_SIZE (frag->fr_subtype) == SHORT
+      && (!is_near_by (frag, seg) || S_FORCE_RELOC (frag->fr_symbol, true)))
+    frag->fr_subtype += LONG - SHORT;
+  if (JUMP_SIZE (frag->fr_subtype) == LONG && !is_near_by (frag, seg)
+      && may_be_far (frag))
+    frag->fr_subtype += FAR - LONG;
   return frag->fr_var = jump_size (frag);
 }
 
-/* It never becomes short again, so this comes to an end.  */
+/* It never becomes smaller again, so this comes to an end.  */
 
 long
-isa_relax_frag (segT seg ATTRIBUTE_UNUSED, fragS *frag, long stretch)
+isa_relax_frag (segT seg, fragS *frag, long stretch)
 {
   int before = jump_size (frag);
   addressT target, address = frag->fr_address + frag->fr_fix;
   fragS *to;
-  unsigned bits;
 
-  if (JUMP_IS_LONG (frag->fr_subtype))
+  if (JUMP_SIZE (frag->fr_subtype) == FAR || !is_near_by (frag, seg))
     return 0;
   to = symbol_get_frag (frag->fr_symbol);
   target = S_GET_VALUE (frag->fr_symbol) + frag->fr_offset;
@@ -1007,8 +1155,7 @@ isa_relax_frag (segT seg ATTRIBUTE_UNUSED, fragS *frag, long stretch)
       else if (target < address)
 	return 0;
     }
-  if (!short_distance (frag, target - address, &bits))
-    frag->fr_subtype |= 1;
+  grow_jump (frag, target - address);
   frag->fr_var = jump_size (frag);
   return frag->fr_var - before;
 }
@@ -1021,10 +1168,20 @@ md_convert_frag (bfd *abfd ATTRIBUTE_UNUSED, segT seg ATTRIBUTE_UNUSED,
   uint64_t word = bfd_get_bits (where, 8 * ISA_INSN_BYTES, false);
   int form = JUMP_FORM (frag->fr_subtype);
   int fixup = JUMP_FIXUP (frag->fr_subtype);
+  int size = jump_size (frag);
   unsigned made, bits;
 
-  if (JUMP_IS_LONG (frag->fr_subtype))
+  if (JUMP_SIZE (frag->fr_subtype) != SHORT)
     {
+      if (JUMP_SIZE (frag->fr_subtype) == FAR)
+	{
+	  int first = opposite_branch (frag, &word);
+
+	  md_number_to_chars (where, word, first);
+	  where += first;
+	  md_number_to_chars (where, isa_tables.long_jump, ISA_INSN_BYTES);
+	  fixup = isa_tables.jump_fixup;
+	}
       fixS *fix = fix_new (frag, where - frag->fr_literal, ISA_INSN_BYTES,
 			   frag->fr_symbol, frag->fr_offset, true,
 			   (bfd_reloc_code_real_type) (BFD_RELOC_UNUSED + 1
@@ -1044,7 +1201,7 @@ md_convert_frag (bfd *abfd ATTRIBUTE_UNUSED, segT seg ATTRIBUTE_UNUSED,
 	abort ();
       md_number_to_chars (where, made | bits, ISA_SHORT_BYTES);
     }
-  frag->fr_fix += jump_size (frag);
+  frag->fr_fix += size;
   frag->fr_var = 0;
 }
 

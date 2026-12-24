@@ -73,6 +73,8 @@ struct isa_relocation
 {
   const char *name;
   uint64_t (*compute) (uint64_t address); /* What the field gets.  */
+  unsigned width;		/* So many bits of the address are for this and
+				   its other part.  */
   bool is_relative;		/* To the instruction.  */
   bool is_paired;		/* The symbol is the label of the instruction
 				   with the rest.  */
@@ -168,8 +170,10 @@ enum isa_argument_kind
   ISA_CONSTANT,			/* VALUE: as written, or a register.  */
   ISA_PARAMETER,		/* The operand as it is.  */
   ISA_FIELD,			/* Bits of the operand's value, from LOW.  */
-  ISA_RELOCATED			/* RELOCATION of the operand, or of the label
+  ISA_RELOCATED,		/* RELOCATION of the operand, or of the label
 				   before step VALUE.  */
+  ISA_COMPUTED			/* COMPUTE of all operands, of which it uses
+				   only numbers.  */
 };
 struct isa_argument
 {
@@ -178,6 +182,7 @@ struct isa_argument
   unsigned parameter, low;
   bool is_label;
   int relocation;
+  uint64_t (*compute) (const uint64_t *operands);
 };
 
 struct isa_step
@@ -199,7 +204,7 @@ struct isa_form
   const struct isa_step *steps;
   unsigned nsteps;
   bool (*fits) (const uint64_t *operands); /* 0: always.  */
-  uint64_t reads;		/* Which operands FITS looks at.  */
+  uint64_t reads;		/* Which operands FITS and COMPUTE look at.  */
   int short_form;		/* It is only this short form, or -1.  */
 };
 
@@ -215,6 +220,13 @@ struct isa_direct_jump
   unsigned indirect, direct;	/* Instructions.  */
   unsigned from, to;		/* Their fields for the return address.  */
   unsigned fixup;		/* Of the direct one.  */
+};
+
+/* A branch, and what makes the opposite one of it.  */
+struct isa_long_branch
+{
+  unsigned instruction;
+  uint64_t flip;		/* These bits.  */
 };
 
 /* Shorter words that stand for instructions.  The functions are explained where
@@ -253,6 +265,11 @@ struct isa_tables
   unsigned nforms;
   const struct isa_direct_jump *direct_jumps;
   unsigned ndirect_jumps;
+  /* If a branch does not reach so far, the opposite one over this jump.  */
+  const struct isa_long_branch *long_branches;
+  unsigned nlong_branches;
+  uint64_t long_jump;		/* Its word.  */
+  unsigned branch_fixup, jump_fixup;
   const struct isa_field *fields;
   unsigned nfields;
   struct isa_short_forms shorts;

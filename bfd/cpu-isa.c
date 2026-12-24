@@ -37,8 +37,8 @@ isa_scan (const bfd_arch_info_type *info, const char *string)
 
 const bfd_arch_info_type bfd_isa_arch =
 {
-  32,				/* Bits in a word.  */
-  32,				/* Bits in an address.  */
+  ISA_ADDRESS_BITS,		/* Bits in a word.  */
+  ISA_ADDRESS_BITS,			/* Bits in an address.  */
   8,				/* Bits in a byte.  */
   bfd_arch_isa,
   0,				/* Machine number.  */

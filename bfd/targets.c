@@ -769,6 +769,7 @@ extern const bfd_target ia64_pei_vec;
 extern const bfd_target ip2k_elf32_vec;
 extern const bfd_target iq2000_elf32_vec;
 extern const bfd_target isa_elf32_vec;
+extern const bfd_target isa_elf64_vec;
 extern const bfd_target kvx_elf32_vec;
 extern const bfd_target kvx_elf64_vec;
 extern const bfd_target lm32_elf32_vec;
@@ -1128,6 +1129,9 @@ static const bfd_target * const _bfd_target_vector[] =
 	&iq2000_elf32_vec,
 
 	&isa_elf32_vec,
+#ifdef BFD64
+	&isa_elf64_vec,
+#endif
 
 #ifdef BFD64
 	&kvx_elf32_vec,
@@ -1486,8 +1490,10 @@ find_target (const char *name)
   /* Linker scripts of programs for a machine name its format as that of its
      other tools: if the target is isa, by the name from its description.  */
   if (bfd_default_vector[0] != NULL
-      && strcmp (bfd_default_vector[0]->name, "elf32-isa") == 0
-      && startswith (name, "elf32-little")
+      && (strcmp (bfd_default_vector[0]->name, "elf32-isa") == 0
+	  || strcmp (bfd_default_vector[0]->name, "elf64-isa") == 0)
+      && strncmp (name, bfd_default_vector[0]->name, strlen ("elf32-")) == 0
+      && startswith (name + strlen ("elf32-"), "little")
       && bfd_scan_arch (name + strlen ("elf32-little")) != NULL)
     return bfd_default_vector[0];
 
