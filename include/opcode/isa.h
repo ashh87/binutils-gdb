@@ -79,6 +79,8 @@ struct isa_relocation
   bool is_got;
   bool is_thread;		/* The distance of a thread-local variable from
 				   the start of them all.  */
+  bool is_file;			/* The table has two words for it: which file it
+				   is in, and where there.  */
 };
 
 /* A symbol in a field.  */
@@ -97,9 +99,12 @@ enum isa_data_kind
   ISA_DATA_ADDRESS,
   ISA_DATA_DISTANCE,		/* To a symbol.  */
   /* For what loads a file: an address in it, as it is anywhere; and the distance
-     of a thread-local variable from the thread pointer.  */
+     of a thread-local variable from the thread pointer; or a number for the file
+     that it is in, and its place there.  */
   ISA_DATA_LOADED,
   ISA_DATA_THREAD,
+  ISA_DATA_FILE,
+  ISA_DATA_PLACE,
   /* An address added to what is there, or subtracted from it.  */
   ISA_DATA_SUM,
   ISA_DATA_DIFFERENCE
