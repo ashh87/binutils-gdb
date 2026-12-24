@@ -109,14 +109,29 @@ enum isa_data_kind
   ISA_DATA_PLACE,
   /* An address added to what is there, or subtracted from it.  */
   ISA_DATA_SUM,
-  ISA_DATA_DIFFERENCE
+  ISA_DATA_DIFFERENCE,
+  /* The rest is for what other assemblers make.  An address in place of what is
+     there; the distance in a short form of an instruction; what a linker may do;
+     and instructions of which it leaves as many as an alignment needs.  */
+  ISA_DATA_SET,
+  ISA_DATA_SHORT,
+  ISA_DATA_HINT,
+  ISA_DATA_PADDING
 };
 
 struct isa_data_relocation
 {
   const char *name;
-  unsigned bits;
+  unsigned bits;		/* 0, for a sum of addresses: in LEB128.  */
   enum isa_data_kind kind;
+  int elf_type;
+};
+
+/* A symbol in two instructions, one after the other.  */
+struct isa_two_words
+{
+  const char *name;
+  unsigned first, second;	/* Fixups.  */
   int elf_type;
 };
 
@@ -257,6 +272,8 @@ struct isa_tables
   unsigned nrelocations;
   const struct isa_data_relocation *data_relocations;
   unsigned ndata_relocations;
+  const struct isa_two_words *two_words;
+  unsigned ntwo_words;
   const struct isa_instruction *instructions;
   unsigned ninstructions;
   /* In the order to try them.  The first are the instructions themselves, in
