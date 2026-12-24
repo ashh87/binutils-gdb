@@ -439,7 +439,7 @@ parse_number (const struct isa_form *form, unsigned index, const char *s,
   const struct isa_operand *operand = &form->operands[index];
   const char *after = s;
   char *word = word_at (s, &after);
-  bool is_register = false, is_name = false;
+  bool is_register = false, is_name = false, is_unknown = false;
 
   if (word != NULL)
     {
@@ -457,11 +457,15 @@ parse_number (const struct isa_form *form, unsigned index, const char *s,
 	      *end = after;
 	    }
       is_register = str_hash_find (registers, word) != NULL;
+      is_unknown = symbol_find (word) == NULL;
       free (word);
     }
 
   if (is_name)
     ;
+  /* Before an expression makes a symbol of it: another form may have it.  */
+  else if (operand->nnames != 0 && is_unknown && !is_register)
+    return fail (failure, s, _("this is no name or number that fits here"));
   else if (is_register && !to->is_symbol && !takes_address (form, index))
     return fail (failure, s, _("expected a number"));
   else if (*s == '%')
