@@ -204,7 +204,8 @@ isa_pop_insert (void)
 	  break;
 	case ISA_IGNORE:
 	  entry->poc_handler = s_ignore;
-	  if (ISA_SHORT_BYTES && strcmp (entry->poc_name, "option") == 0)
+	  if ((ISA_SHORT_BYTES || ISA_SHRINKS)
+	      && strcmp (entry->poc_name, "option") == 0)
 	    entry->poc_handler = s_option;
 	  break;
 	}

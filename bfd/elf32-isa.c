@@ -1107,13 +1107,20 @@ isa_shrink_call (bfd *abfd, asection *sec, struct bfd_link_info *info,
   return 0;
 }
 
-static int
-isa_compare_relocs (const void *a, const void *b)
-{
-  const Elf_Internal_Rela *x = a, *y = b;
+/* Sort the relocations up to END, which are nearly so, by where they are.  Those for
+   one place stay in order, as a call and that it may get shorter.  */
 
-  return (x->r_offset != y->r_offset ? (x->r_offset < y->r_offset ? -1 : 1)
-	  : x < y ? -1 : x > y);
+static void
+isa_sort_relocs (Elf_Internal_Rela *relocs, Elf_Internal_Rela *end)
+{
+  for (Elf_Internal_Rela *next = relocs + 1; next < end; next++)
+    {
+      Elf_Internal_Rela one = *next, *to = next;
+
+      for (; to > relocs && to[-1].r_offset > one.r_offset; to--)
+	*to = to[-1];
+      *to = one;
+    }
 }
 
 /* Make code in SEC shorter, where an assembler says that this is all right: calls,
@@ -1158,7 +1165,7 @@ isa_relax_section (bfd *abfd, asection *sec, struct bfd_link_info *info,
   if (!any)
     return true;
   if (!in_order)
-    qsort (relocs, sec->reloc_count, sizeof (*relocs), isa_compare_relocs);
+    isa_sort_relocs (relocs, relend);
 
   contents = elf_section_data (sec)->this_hdr.contents;
   if (contents == NULL && !bfd_malloc_and_get_section (abfd, sec, &contents))
