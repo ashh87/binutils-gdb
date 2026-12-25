@@ -120,7 +120,8 @@ enum isa_data_kind
   ISA_DATA_SET,
   ISA_DATA_SHORT,
   ISA_DATA_HINT,
-  ISA_DATA_PADDING
+  ISA_DATA_PADDING,
+  ISA_DATA_SHORTER		/* The linker may make one instruction of two.  */
 };
 
 struct isa_data_relocation

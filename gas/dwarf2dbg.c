@@ -115,6 +115,13 @@
 # define DWARF2_USE_FIXED_ADVANCE_PC	linkrelax
 #endif
 
+/* Whether the linker has to compute one advance of the address: where the target
+   can tell, it is not the same for all.  */
+#ifndef TC_LINE_FRAG_IS_FIXED
+# define TC_LINE_FRAG_INIT(FRAG, TO, FROM)
+# define TC_LINE_FRAG_IS_FIXED(FRAG)	DWARF2_USE_FIXED_ADVANCE_PC
+#endif
+
 /* First special line opcode - leave room for the standard opcodes.
    Note: If you want to change this, you'll have to update the
    "standard_opcode_lengths" table that is emitted below in
@@ -1896,9 +1903,14 @@ relax_inc_line_addr (int line_delta, symbolS *to_sym, symbolS *from_sym)
   exp.X_op_symbol = from_sym;
   exp.X_add_number = 0;
 
+  /* Room for either, so that it is all in this frag.  */
+  frag_grow (size_fixed_inc_line_addr (line_delta, -DWARF2_LINE_MIN_INSN_LENGTH)
+	     + size_inc_line_addr (line_delta, -DWARF2_LINE_MIN_INSN_LENGTH));
+  TC_LINE_FRAG_INIT (frag_now, to_sym, from_sym);
+
   /* The maximum size of the frag is the line delta with a maximum
      sized address delta.  */
-  if (DWARF2_USE_FIXED_ADVANCE_PC)
+  if (TC_LINE_FRAG_IS_FIXED (frag_now))
     max_chars = size_fixed_inc_line_addr (line_delta,
 					  -DWARF2_LINE_MIN_INSN_LENGTH);
   else
@@ -1919,7 +1931,7 @@ dwarf2dbg_estimate_size_before_relax (fragS *frag)
   int size;
 
   addr_delta = resolve_symbol_value (frag->fr_symbol);
-  if (DWARF2_USE_FIXED_ADVANCE_PC)
+  if (TC_LINE_FRAG_IS_FIXED (frag))
     size = size_fixed_inc_line_addr (frag->fr_offset, addr_delta);
   else
     size = size_inc_line_addr (frag->fr_offset, addr_delta);
@@ -1953,7 +1965,7 @@ dwarf2dbg_convert_frag (fragS *frag)
 {
   offsetT addr_diff;
 
-  if (DWARF2_USE_FIXED_ADVANCE_PC)
+  if (TC_LINE_FRAG_IS_FIXED (frag))
     {
       /* If linker relaxation is enabled then the distance between the two
 	 symbols in the frag->fr_symbol expression might change.  Hence we
@@ -1977,7 +1989,7 @@ dwarf2dbg_convert_frag (fragS *frag)
      course, have allocated enough memory earlier.  */
   gas_assert (frag->fr_var >= (int) frag->fr_subtype);
 
-  if (DWARF2_USE_FIXED_ADVANCE_PC)
+  if (TC_LINE_FRAG_IS_FIXED (frag))
     emit_fixed_inc_line_addr (frag->fr_offset, addr_diff, frag,
 			      frag->fr_literal + frag->fr_fix,
 			      frag->fr_subtype);

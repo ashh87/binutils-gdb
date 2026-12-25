@@ -64,18 +64,71 @@ extern int isa_has_difference (struct fix *);
 /* Parts of an address are for the linker; only a jump can be complete.  */
 extern int isa_force_relocation (struct fix *);
 #define TC_FORCE_RELOCATION(FIX) isa_force_relocation (FIX)
-#define tc_fix_adjustable(FIX) \
-  ((FIX)->fx_r_type <= BFD_RELOC_UNUSED)
+extern bool isa_fix_adjustable (const struct fix *);
+#define tc_fix_adjustable(FIX) isa_fix_adjustable (FIX)
 
 /* Gaps in code.  */
 #define MAX_MEM_FOR_RS_ALIGN_CODE(P2ALIGN, MAX) (2 * ISA_INSN_BYTES)
 extern void isa_handle_align (struct frag *);
 #define HANDLE_ALIGN(seg, frag) isa_handle_align (frag)
 
+/* At the end of a section, as the usual definition says; but not after what the
+   linker makes shorter: the gap would stay.  */
+#define SUB_SEGMENT_ALIGN(SEG, FRCHAIN)					\
+  (!(FRCHAIN)->frch_next && subseg_text_p (SEG)				\
+   && !do_not_pad_sections_to_alignment					\
+   && !seg_info (SEG)->tc_segment_info_data.shrinks			\
+   ? get_recorded_alignment (SEG) : 0)
+
 /* A quote after a name is of the name, if the description has such names.  */
 #define tc_quote_ends_name ISA_QUOTES
 
-#define DWARF2_LINE_MIN_INSN_LENGTH ISA_CODE_UNIT
+/* The linker may make one instruction of the two of a call.  A label after one is
+   then not as far as it seems here from a label before: SHRINKS_BEFORE of their
+   frags differ.  Such a distance is left to the linker; others are known here.  */
+struct isa_frag
+{
+  bool shrinks;			/* What is last in it, and part of that may go.  */
+  bool is_fixed_advance;	/* Of the line table: over such a place.  */
+  unsigned shrinks_before;
+};
+#define TC_FRAG_TYPE struct isa_frag
+struct isa_segment
+{
+  bool shrinks;
+};
+#define TC_SEGMENT_INFO_TYPE struct isa_segment
+
+extern bool isa_do_align (int, const char *);
+#define md_do_align(N, FILL, LEN, MAX, LABEL)				\
+  if ((N) != 0 && isa_do_align (N, FILL))				\
+    goto LABEL
+extern void isa_finish (void);
+#define md_finish isa_finish
+extern void isa_before_output (void);
+#define md_pre_output_hook isa_before_output ()
+extern void isa_after_relax (void);
+#define md_post_relax_hook isa_after_relax ()
+#define GAS_SORT_RELOCS 1
+
+extern bool isa_changes_distance (const symbolS *, const symbolS *);
+extern bool isa_changes_fix (const symbolS *, const struct fix *);
+#define TC_FORCE_RELOCATION_SUB_SAME(FIX, SEG)				\
+  (!SEG_NORMAL (SEG)							\
+   || isa_changes_distance ((FIX)->fx_addsy, (FIX)->fx_subsy))
+#define TC_FORCE_RELOCATION_SUB_LOCAL(FIX, SEG)				\
+  ((!md_register_arithmetic && (SEG) == reg_section)			\
+   || isa_changes_fix ((FIX)->fx_subsy, FIX))
+#define TC_FORCE_RELOCATION_LOCAL(FIX)					\
+  (!(FIX)->fx_pcrel || TC_FORCE_RELOCATION (FIX)			\
+   || isa_changes_fix ((FIX)->fx_addsy, FIX))
+
+#define TC_LINE_FRAG_INIT(FRAG, TO, FROM)				\
+  ((FRAG)->tc_frag_data.is_fixed_advance = isa_changes_distance (TO, FROM))
+#define TC_LINE_FRAG_IS_FIXED(FRAG) ((FRAG)->tc_frag_data.is_fixed_advance)
+
+/* The linker puts bytes there, not instructions.  */
+#define DWARF2_LINE_MIN_INSN_LENGTH (ISA_SHRINKS ? 1 : ISA_CODE_UNIT)
 
 #if ISA_STACK_POINTER >= 0
 #define TARGET_USE_CFIPOP 1

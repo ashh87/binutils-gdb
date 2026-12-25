@@ -26,6 +26,7 @@
 #include "subsegs.h"
 #include "dwarf2dbg.h"
 #include "dw2gencfi.h"
+#include "dwarf2.h"
 #include "opcode/isa.h"
 
 const char comment_chars[] = "#";
@@ -41,13 +42,15 @@ static int *next_form;
 
 /*** Options.  ***/
 
-/* What compilers say about RISC-V is accepted: the description decides, and
-   the linker never relaxes anything.  */
+/* What compilers say about RISC-V is accepted: the description decides.  */
 const char md_shortopts[] = "m:";
 enum { OPTION_IGNORED = OPTION_MD_BASE };
 
 /* Do functions take floating-point numbers in registers only for them?  */
 static bool is_hard = false;
+
+/* May the linker make code shorter?  */
+static bool may_shrink = ISA_SHRINKS;
 
 const struct option md_longopts[] =
 {
@@ -70,16 +73,23 @@ md_parse_option (int c, const char *arg)
 	as_fatal (_("the instruction set has no hard ABI"));
       return is_hard || strcmp (abi, "soft") == 0;
     }
+  if (c == 'm' && (strcmp (arg, "relax") == 0 || strcmp (arg, "no-relax") == 0))
+    {
+      may_shrink = ISA_SHRINKS && *arg == 'r';
+      return 1;
+    }
   return (c == 'm'
 	  && (startswith (arg, "arch=") || startswith (arg, "abi=")
-	      || startswith (arg, "isa-spec=") || strcmp (arg, "relax") == 0
-	      || strcmp (arg, "no-relax") == 0));
+	      || startswith (arg, "isa-spec=")));
 }
 
 void
 md_show_usage (FILE *stream)
 {
   fprintf (stream, _("Instruction set: %s\n"), ISA_NAME);
+  if (ISA_SHRINKS)
+    fprintf (stream, _("\
+  -mrelax | -mno-relax    the linker may make calls shorter (default), or not\n"));
   if (ISA_ELF_NUMBER_FLAGS >= 0)
     fprintf (stream, _("\
   -mfloat-abi=soft|hard   floating-point numbers go to functions in registers\n\
@@ -117,7 +127,7 @@ dot_form (int i)
 static bool may_shorten = ISA_SHORT_BYTES != 0;
 static struct saved
 {
-  bool may_shorten;
+  bool may_shorten, may_shrink;
   struct saved *before;
 } *saved_options;
 
@@ -133,10 +143,15 @@ s_option (int unused ATTRIBUTE_UNUSED)
     may_shorten = true;
   else if (strcmp (name, "norvc") == 0)
     may_shorten = false;
+  else if (strcmp (name, "relax") == 0)
+    may_shrink = ISA_SHRINKS;
+  else if (strcmp (name, "norelax") == 0)
+    may_shrink = false;
   else if (strcmp (name, "push") == 0)
     {
       struct saved *now = XNEW (struct saved);
       now->may_shorten = may_shorten;
+      now->may_shrink = may_shrink;
       now->before = saved_options;
       saved_options = now;
     }
@@ -148,6 +163,7 @@ s_option (int unused ATTRIBUTE_UNUSED)
       else
 	{
 	  may_shorten = last->may_shorten;
+	  may_shrink = last->may_shrink;
 	  saved_options = last->before;
 	  free (last);
 	}
@@ -924,7 +940,9 @@ build (const struct isa_form *form, const struct given *given,
 /* A jump whose length depends on the distance is in a frag of its own, with
    these as its subtype: the short form it may have, or -1, the fixup, and which
    of them it is now.  A branch may be a FAR one: the opposite, over a jump.  */
-enum jump_size { SHORT, LONG, FAR, JUMP_SIZES };
+/* The last two are of one size here, and the linker makes them smaller: a call,
+   of which JUMP_FIXUP is the number in the table of two words, and an alignment.  */
+enum jump_size { SHORT, LONG, FAR, CALL, ALIGNMENT, JUMP_SIZES };
 #define JUMP_SUBTYPE(FORM, FIXUP, SIZE) \
   ((((FORM) + 1) * isa_tables.nfixups + (FIXUP)) * JUMP_SIZES + (SIZE))
 #define JUMP_SIZE(SUBTYPE) ((enum jump_size) ((SUBTYPE) % JUMP_SIZES))
@@ -979,6 +997,105 @@ emit_branch (const struct made *made)
       || opposite (made->word) == 0)
     return false;
   emit_jump (made, -1, LONG);
+  return true;
+}
+
+/*** What the linker may make shorter.  ***/
+
+/* The number for gas of the relocation that does KIND with BITS bits, or
+   BFD_RELOC_UNUSED.  */
+
+static bfd_reloc_code_real_type
+kind_code (enum isa_data_kind kind, unsigned bits)
+{
+  for (unsigned i = 0; i < isa_tables.ndata_relocations; i++)
+    if (isa_tables.data_relocations[i].bits == bits
+	&& isa_tables.data_relocations[i].kind == kind)
+      return BFD_RELOC_UNUSED + 1 + isa_tables.nfixups + i;
+  return BFD_RELOC_UNUSED;
+}
+
+/* That for a short form: the first is for branches, the second for jumps.  */
+
+static bfd_reloc_code_real_type
+short_code (int nth)
+{
+  for (unsigned i = 0; i < isa_tables.ndata_relocations; i++)
+    if (isa_tables.data_relocations[i].kind == ISA_DATA_SHORT && nth-- == 0)
+      return BFD_RELOC_UNUSED + 1 + isa_tables.nfixups + i;
+  return BFD_RELOC_UNUSED;
+}
+
+/* The next SIZE bytes, which are there, are for the linker to make shorter.  */
+
+static void
+end_shrinking_frag (unsigned size, unsigned subtype, symbolS *symbol,
+		    offsetT offset, char *where)
+{
+  frag_now->tc_frag_data.shrinks = true;
+  seg_info (now_seg)->tc_segment_info_data.shrinks = true;
+  frag_var (rs_machine_dependent, size, size, subtype, symbol, offset, where);
+}
+
+/* If the two steps in MADE jump to a symbol, let the linker know that one
+   instruction may do.  */
+
+static bool
+emit_call (const struct made *made)
+{
+  const expressionS *e = &made[0].fixes[0].expression;
+  int two = -1;
+  bool is_jump = false;
+  char *where;
+
+  if (!may_shrink || made[0].nfixes != 1 || made[1].nfixes != 1
+      || e->X_op != O_symbol)
+    return false;
+  for (unsigned i = 0; i < isa_tables.ntwo_words; i++)
+    if ((int) isa_tables.two_words[i].first == made[0].fixes[0].fixup
+	&& (int) isa_tables.two_words[i].second == made[1].fixes[0].fixup)
+      two = i;
+  for (unsigned i = 0; i < isa_tables.ndirect_jumps; i++)
+    {
+      const struct isa_instruction *insn
+	= &isa_tables.instructions[isa_tables.direct_jumps[i].indirect];
+      is_jump |= (made[1].word & insn->mask) == insn->match;
+    }
+  if (two < 0 || !is_jump)
+    return false;
+  dwarf2_emit_insn (0);
+  frag_grow (2 * ISA_INSN_BYTES);
+  where = frag_more (0);
+  md_number_to_chars (where, made[0].word, ISA_INSN_BYTES);
+  md_number_to_chars (where + ISA_INSN_BYTES, made[1].word, ISA_INSN_BYTES);
+  end_shrinking_frag (2 * ISA_INSN_BYTES, JUMP_SUBTYPE (-1, two, CALL),
+		      e->X_add_symbol, e->X_add_number, where);
+  return true;
+}
+
+static void put_nops (char *, unsigned);
+
+/* An alignment to 1 << POWER in code, after code that may get shorter: as many
+   instructions that do nothing as it may take, and the linker removes the rest.  */
+
+bool
+isa_do_align (int power, const char *fill ATTRIBUTE_UNUSED)
+{
+  unsigned size;
+  char *where;
+
+  if (!may_shrink || !subseg_text_p (now_seg)
+      || (!seg_info (now_seg)->tc_segment_info_data.shrinks && now_subseg == 0)
+      || (1u << power) <= ISA_CODE_UNIT)
+    return false;
+  /* After data in code.  */
+  frag_align (ffs (ISA_CODE_UNIT) - 1, 0, 0);
+  size = (1u << power) - ISA_CODE_UNIT;
+  frag_grow (size);
+  where = frag_more (0);
+  put_nops (where, size);
+  end_shrinking_frag (size, JUMP_SUBTYPE (-1, 0, ALIGNMENT), section_symbol (absolute_section),
+		      size, where);
   return true;
 }
 
@@ -1048,6 +1165,8 @@ static void
 emit (const struct isa_form *form, struct made *made, symbolS **labels)
 {
   record_alignment (now_seg, ffs (ISA_CODE_UNIT) - 1);
+  if (form->nsteps == 2 && emit_call (made))
+    return;
   for (unsigned s = 0; s < form->nsteps; s++)
     {
       const struct isa_instruction *insn
@@ -1229,6 +1348,9 @@ jump_size (const fragS *frag)
 
   switch (JUMP_SIZE (frag->fr_subtype))
     {
+    case CALL:
+    case ALIGNMENT:
+      return frag->fr_var;
     case SHORT:
       return ISA_SHORT_BYTES;
     case LONG:
@@ -1285,6 +1407,8 @@ is_near_by (const fragS *frag, segT seg)
 int
 md_estimate_size_before_relax (fragS *frag, segT seg)
 {
+  if (JUMP_SIZE (frag->fr_subtype) >= CALL)
+    return frag->fr_var;
   /* Short ones have none.  */
   if (JUMP_SIZE (frag->fr_subtype) == SHORT
       && (!is_near_by (frag, seg) || S_FORCE_RELOC (frag->fr_symbol, true)))
@@ -1304,7 +1428,7 @@ isa_relax_frag (segT seg, fragS *frag, long stretch)
   addressT target, address = frag->fr_address + frag->fr_fix;
   fragS *to;
 
-  if (JUMP_SIZE (frag->fr_subtype) == FAR || !is_near_by (frag, seg))
+  if (JUMP_SIZE (frag->fr_subtype) >= FAR || !is_near_by (frag, seg))
     return 0;
   to = symbol_get_frag (frag->fr_symbol);
   target = S_GET_VALUE (frag->fr_symbol) + frag->fr_offset;
@@ -1322,11 +1446,53 @@ isa_relax_frag (segT seg, fragS *frag, long stretch)
   return frag->fr_var - before;
 }
 
+/* FRAG gets a relocation with CODE at WHERE.  */
+
+static void
+relocate_frag (fragS *frag, long where, int size, symbolS *symbol, offsetT offset,
+	       bfd_reloc_code_real_type code)
+{
+  fixS *fix = fix_new (frag, where, size, symbol, offset, false, code);
+
+  fix->fx_file = frag->fr_file;
+  fix->fx_line = frag->fr_line;
+  fix->fx_no_overflow = 1;
+}
+
+static void
+convert_shrinking_frag (fragS *frag)
+{
+  long where = frag->fr_opcode - frag->fr_literal;
+  int size = frag->fr_var;
+
+  if (JUMP_SIZE (frag->fr_subtype) == CALL)
+    {
+      relocate_frag (frag, where, size, frag->fr_symbol, frag->fr_offset,
+		     (BFD_RELOC_UNUSED + 1 + isa_tables.nfixups
+		      + isa_tables.ndata_relocations
+		      + JUMP_FIXUP (frag->fr_subtype)));
+      relocate_frag (frag, where, 0, section_symbol (absolute_section), 0,
+		     kind_code (ISA_DATA_SHORTER, 0));
+    }
+  else
+    relocate_frag (frag, where, 0, section_symbol (absolute_section), size,
+		   kind_code (ISA_DATA_PADDING, 0));
+  frag->fr_fix += size;
+  frag->fr_var = 0;
+}
+
 void
 md_convert_frag (bfd *abfd ATTRIBUTE_UNUSED, segT seg ATTRIBUTE_UNUSED,
 		 fragS *frag)
 {
   char *where = frag->fr_opcode;
+
+  if (JUMP_SIZE (frag->fr_subtype) >= CALL)
+    {
+      convert_shrinking_frag (frag);
+      return;
+    }
+
   uint64_t word = bfd_get_bits (where, 8 * ISA_INSN_BYTES, false);
   int form = JUMP_FORM (frag->fr_subtype);
   int fixup = JUMP_FIXUP (frag->fr_subtype);
@@ -1362,6 +1528,12 @@ md_convert_frag (bfd *abfd ATTRIBUTE_UNUSED, segT seg ATTRIBUTE_UNUSED,
 			       - frag->fr_address - frag->fr_fix), &bits))
 	abort ();
       md_number_to_chars (where, made | bits, ISA_SHORT_BYTES);
+      if (symbol_get_frag (frag->fr_symbol)->tc_frag_data.shrinks_before
+	  != frag->tc_frag_data.shrinks_before)
+	relocate_frag (frag, where - frag->fr_literal, ISA_SHORT_BYTES,
+		       frag->fr_symbol, frag->fr_offset,
+		       short_code (fixup == (int) isa_tables.branch_fixup
+				   ? 0 : 1));
     }
   frag->fr_fix += size;
   frag->fr_var = 0;
@@ -1377,12 +1549,27 @@ fixup_of (const fixS *fix)
 	  ? &isa_tables.fixups[fix->fx_r_type - BFD_RELOC_UNUSED - 1] : NULL);
 }
 
+/* Is FIX one of those that only the linker can do?  */
+
+static bool
+is_for_linker (const fixS *fix)
+{
+  unsigned number = fix->fx_r_type - BFD_RELOC_UNUSED - 1;
+
+  if (fix->fx_r_type <= BFD_RELOC_UNUSED || number < isa_tables.nfixups)
+    return false;
+  number -= isa_tables.nfixups;
+  return (number >= isa_tables.ndata_relocations
+	  || isa_tables.data_relocations[number].kind >= ISA_DATA_SUM);
+}
+
 int
 isa_force_relocation (fixS *fix)
 {
   const struct isa_fixup *fixup = fixup_of (fix);
 
   return ((fixup != NULL && fixup->relocation >= 0)
+	  || is_for_linker (fix)
 	  || generic_force_reloc (fix));
 }
 
@@ -1392,11 +1579,7 @@ isa_force_relocation (fixS *fix)
 static bfd_reloc_code_real_type
 data_code (const fixS *fix, enum isa_data_kind kind)
 {
-  for (unsigned i = 0; i < isa_tables.ndata_relocations; i++)
-    if (isa_tables.data_relocations[i].bits == 8u * fix->fx_size
-	&& isa_tables.data_relocations[i].kind == kind)
-      return BFD_RELOC_UNUSED + 1 + isa_tables.nfixups + i;
-  return BFD_RELOC_UNUSED;
+  return kind_code (kind, 8u * fix->fx_size);
 }
 
 /* Can the linker put a distance between two symbols where FIX is?  */
@@ -1428,6 +1611,8 @@ md_apply_fix (fixS *fix, valueT *value, segT seg)
   if (fix->fx_addsy == NULL && !fix->fx_pcrel
       && (fixup == NULL || fixup->relocation < 0))
     fix->fx_done = 1;
+  if (is_for_linker (fix))
+    return;
   if (!fix->fx_done)
     {
       /* Without a relocation for the distance from here, that from the start of
@@ -1511,12 +1696,295 @@ tc_gen_reloc (asection *section ATTRIBUTE_UNUSED, fixS *fix)
   return rels;
 }
 
+/*** Distances that change when the linker makes code shorter.  ***/
+
+/* Do the frags of these symbols, of one section, have something between them that
+   may shrink?  */
+
+bool
+isa_changes_distance (const symbolS *a, const symbolS *b)
+{
+  return (ISA_SHRINKS
+	  && (symbol_get_frag (a)->tc_frag_data.shrinks_before
+	      != symbol_get_frag (b)->tc_frag_data.shrinks_before));
+}
+
+bool
+isa_changes_fix (const symbolS *symbol, const fixS *fix)
+{
+  return (ISA_SHRINKS
+	  && (symbol_get_frag (symbol)->tc_frag_data.shrinks_before
+	      != fix->fx_frag->tc_frag_data.shrinks_before));
+}
+
+/* May the symbol of FIX become that of its section, and a number?  */
+
+bool
+isa_fix_adjustable (const fixS *fix)
+{
+  segment_info_type *info;
+
+  if (fix->fx_r_type > BFD_RELOC_UNUSED)
+    return false;
+  info = SEG_NORMAL (S_GET_SEGMENT (fix->fx_addsy))
+	 ? seg_info (S_GET_SEGMENT (fix->fx_addsy)) : NULL;
+  return info == NULL || !info->tc_segment_info_data.shrinks;
+}
+
+static void
+count_shrinking (bfd *abfd ATTRIBUTE_UNUSED, asection *sec,
+		 void *unused ATTRIBUTE_UNUSED)
+{
+  segment_info_type *info = seg_info (sec);
+  unsigned count = 0;
+
+  if (info == NULL || !info->tc_segment_info_data.shrinks)
+    return;
+  for (frchainS *chain = info->frchainP; chain != NULL; chain = chain->frch_next)
+    for (fragS *frag = chain->frch_root; frag != NULL; frag = frag->fr_next)
+      {
+	frag->tc_frag_data.shrinks_before = count;
+	count += frag->tc_frag_data.shrinks;
+      }
+}
+
+/* Before the line table and those for unwinding are written.  */
+
+void
+isa_finish (void)
+{
+  bfd_map_over_sections (stdoutput, count_shrinking, NULL);
+}
+
+/* Numbers whose size gas chooses: in LEB128, and steps of the address in the
+   tables for unwinding.  */
+static struct number
+{
+  asection *sec;
+  fragS *frag;
+  long where;			/* In FRAG, or for a step in OPCODE's.  */
+  fragS *opcode;		/* 0: LEB128.  */
+  symbolS *plus, *minus;
+  offsetT more;
+  struct number *next;
+} *numbers;
+
+/* If E is a distance in code that will change.  */
+
+static bool
+is_changing (const expressionS *e)
+{
+  return (e->X_op == O_subtract
+	  && S_GET_SEGMENT (e->X_add_symbol) == S_GET_SEGMENT (e->X_op_symbol)
+	  && SEG_NORMAL (S_GET_SEGMENT (e->X_add_symbol))
+	  && isa_changes_distance (e->X_add_symbol, e->X_op_symbol));
+}
+
+static bool
+is_computed (symbolS *symbol)
+{
+  return S_GET_SEGMENT (symbol) == expr_section;
+}
+
+/* Is there such a distance anywhere in the value of SYMBOL?  */
+
+static bool
+has_changing (symbolS *symbol, int depth)
+{
+  const expressionS *e;
+
+  if (symbol == NULL || depth > 20 || !is_computed (symbol))
+    return false;
+  e = symbol_get_value_expression (symbol);
+  return (is_changing (e) || has_changing (e->X_add_symbol, depth + 1)
+	  || has_changing (e->X_op_symbol, depth + 1));
+}
+
+/* If E is A + (B - A), as gas says where a function ends, make it B.  */
+
+static void
+simplify_sum (expressionS *e)
+{
+  const expressionS *distance;
+
+  if (e->X_op != O_add || !is_computed (e->X_op_symbol))
+    return;
+  distance = symbol_get_value_expression (e->X_op_symbol);
+  if (distance->X_op == O_subtract
+      && !is_computed (e->X_add_symbol) && !is_computed (distance->X_op_symbol)
+      && (symbol_get_frag (distance->X_op_symbol)
+	  == symbol_get_frag (e->X_add_symbol))
+      && (S_GET_VALUE (distance->X_op_symbol) == S_GET_VALUE (e->X_add_symbol)))
+    {
+      e->X_op = O_symbol;
+      e->X_add_symbol = distance->X_add_symbol;
+      e->X_add_number += distance->X_add_number;
+    }
+}
+
+static void
+find_changing (bfd *abfd ATTRIBUTE_UNUSED, asection *sec,
+	       void *unused ATTRIBUTE_UNUSED)
+{
+  segment_info_type *info = seg_info (sec);
+
+  if (info == NULL)
+    return;
+  for (frchainS *chain = info->frchainP; chain != NULL; chain = chain->frch_next)
+    {
+      for (fixS *fix = chain->fix_root; fix != NULL; fix = fix->fx_next)
+	{
+	  /* A name for a distance.  */
+	  while (fix->fx_addsy != NULL && fix->fx_subsy == NULL && !fix->fx_pcrel
+		 && is_computed (fix->fx_addsy))
+	    {
+	      expressionS *e = symbol_get_value_expression (fix->fx_addsy);
+
+	      simplify_sum (e);
+	      if (e->X_op != O_symbol && !is_changing (e))
+		break;
+	      if (e->X_op == O_subtract)
+		fix->fx_subsy = e->X_op_symbol;
+	      fix->fx_offset += e->X_add_number;
+	      fix->fx_addsy = e->X_add_symbol;
+	    }
+	  if (has_changing (fix->fx_addsy, 0) || has_changing (fix->fx_subsy, 0))
+	    as_bad_where (fix->fx_file, fix->fx_line,
+			  _("this is computed from a distance that the linker"
+			    " may change: put `.option norelax' before the code"));
+	}
+      for (fragS *frag = chain->frch_root; frag != NULL; frag = frag->fr_next)
+	{
+	  const expressionS *e;
+	  struct number *number;
+
+	  if (frag->fr_symbol == NULL
+	      || (frag->fr_type != rs_leb128 && frag->fr_type != rs_cfa
+		  && frag->fr_type != rs_space && frag->fr_type != rs_org))
+	    continue;
+	  if (frag->fr_type == rs_org
+	      ? (S_GET_SEGMENT (frag->fr_symbol) == sec
+		 && (symbol_get_frag (frag->fr_symbol)
+		     ->tc_frag_data.shrinks_before
+		     != frag->tc_frag_data.shrinks_before))
+	      : frag->fr_type == rs_space && has_changing (frag->fr_symbol, 0))
+	    as_bad_where (frag->fr_file, frag->fr_line,
+			  _("this size depends on a distance that the linker"
+			    " may change: put `.option norelax' before the code"));
+	  if ((frag->fr_type != rs_leb128 && frag->fr_type != rs_cfa)
+	      || !is_computed (frag->fr_symbol))
+	    continue;
+	  e = symbol_get_value_expression (frag->fr_symbol);
+	  if (!is_changing (e))
+	    {
+	      if (has_changing (frag->fr_symbol, 0))
+		as_bad_where (frag->fr_file, frag->fr_line,
+			      _("this is computed from a distance that the linker"
+				" may change: put `.option norelax' before the"
+				" code"));
+	      continue;
+	    }
+	  if (frag->fr_type == rs_leb128 && frag->fr_subtype != 0)
+	    as_bad_where (frag->fr_file, frag->fr_line,
+			  _("the linker may change this distance, and has no"
+			    " relocation for a signed one in LEB128"));
+	  number = notes_alloc (sizeof (*number));
+	  number->sec = sec;
+	  number->frag = frag;
+	  number->where = frag->fr_fix;
+	  number->opcode = NULL;
+	  if (frag->fr_type == rs_cfa)
+	    {
+	      number->opcode = (fragS *) frag->fr_opcode;
+	      number->where = frag->fr_offset;
+	    }
+	  number->plus = e->X_add_symbol;
+	  number->minus = e->X_op_symbol;
+	  number->more = e->X_add_number;
+	  number->next = numbers;
+	  numbers = number;
+	}
+    }
+}
+
+void
+isa_before_output (void)
+{
+  if (!ISA_SHRINKS)
+    return;
+  bfd_map_over_sections (stdoutput, count_shrinking, NULL);
+  bfd_map_over_sections (stdoutput, find_changing, NULL);
+}
+
+/* Now their sizes are known, and stay.  */
+
+void
+isa_after_relax (void)
+{
+  segT seg = now_seg;
+  subsegT subseg = now_subseg;
+
+  for (struct number *number = numbers; number != NULL; number = number->next)
+    {
+      fragS *frag = number->frag;
+      long where = number->where;
+      unsigned bits = 0;
+
+      if (number->opcode != NULL)
+	{
+	  char *opcode = number->opcode->fr_literal + where;
+
+	  if ((*opcode & 0xc0) == DW_CFA_advance_loc)
+	    {
+	      frag = number->opcode;
+	      bits = 6;
+	    }
+	  else if (*opcode == DW_CFA_advance_loc1
+		   || *opcode == DW_CFA_advance_loc2
+		   || *opcode == DW_CFA_advance_loc4)
+	    {
+	      bits = (*opcode == DW_CFA_advance_loc1 ? 8
+		      : *opcode == DW_CFA_advance_loc2 ? 16 : 32);
+	      where = frag->fr_fix - bits / 8;
+	    }
+	  else
+	    continue;
+	}
+      subseg_change (number->sec, 0);
+      relocate_frag (frag, where, (bits + 7) / 8, number->plus, number->more,
+		     kind_code (ISA_DATA_SET, bits));
+      relocate_frag (frag, where, (bits + 7) / 8, number->minus, 0,
+		     kind_code (ISA_DATA_DIFFERENCE, bits));
+    }
+  if (numbers != NULL)
+    subseg_change (seg, subseg);
+}
+
 /*** The rest.  ***/
 
 const char *
 md_atof (int type, char *to, int *size)
 {
   return ieee_md_atof (type, to, size, false);
+}
+
+/* SIZE bytes of `nop' at WHERE, whole instructions.  */
+
+static void
+put_nops (char *where, unsigned size)
+{
+  if (ISA_SHORT_BYTES && size % ISA_INSN_BYTES != 0)
+    {
+      unsigned word = 0;
+
+      if (isa_tables.shorts.shorten (ISA_NOP, 0, -1, &word) < 0)
+	as_bad (_("there is no short `nop' for this gap"));
+      md_number_to_chars (where, word, ISA_SHORT_BYTES);
+      where += ISA_SHORT_BYTES;
+      size -= ISA_SHORT_BYTES;
+    }
+  for (; size != 0; where += ISA_INSN_BYTES, size -= ISA_INSN_BYTES)
+    md_number_to_chars (where, ISA_NOP, ISA_INSN_BYTES);
 }
 
 /* Zeros up to the first whole instruction, where there is nothing to run; then

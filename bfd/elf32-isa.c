@@ -185,6 +185,11 @@ isa_reloc_type_lookup (bfd *abfd ATTRIBUTE_UNUSED,
 	  && code - BFD_RELOC_UNUSED - 1 < isa_tables.ndata_relocations)
 	return isa_howto (isa_tables.data_relocations[code - BFD_RELOC_UNUSED
 						      - 1].elf_type);
+      code -= isa_tables.ndata_relocations;
+      if (code > BFD_RELOC_UNUSED
+	  && code - BFD_RELOC_UNUSED - 1 < isa_tables.ntwo_words)
+	return isa_howto (isa_tables.two_words[code - BFD_RELOC_UNUSED
+					       - 1].elf_type);
       return NULL;
     }
   for (unsigned i = 0; i < isa_tables.ndata_relocations; i++)
@@ -269,6 +274,10 @@ struct isa_symbol
 /* --no-relax: do not change instructions.  */
 static bool isa_no_relax;
 
+/* Has the space before something aligned got its size?  ld may do all of this again,
+   when it finds that it needs other program headers; code must keep its size then.  */
+static bool isa_is_aligned;
+
 #define isa_pair(h) (((struct isa_symbol *) (h))->pair)
 
 static struct bfd_hash_entry *
@@ -345,6 +354,16 @@ isa_is_padding (unsigned type)
   return (isa_howto (type) != NULL && isa_data_of[type] >= 0
 	  && (isa_tables.data_relocations[isa_data_of[type]].kind
 	      == ISA_DATA_PADDING));
+}
+
+/* Does TYPE say that a linker may make the instructions there shorter?  */
+
+static bool
+isa_is_shorter (unsigned type)
+{
+  return (isa_howto (type) != NULL && isa_data_of[type] >= 0
+	  && (isa_tables.data_relocations[isa_data_of[type]].kind
+	      == ISA_DATA_SHORTER));
 }
 
 /* Is the address of H only known when the program is loaded?  */
@@ -426,10 +445,13 @@ isa_check_relocs (bfd *abfd, struct bfd_link_info *info, asection *sec,
 	    h = (struct elf_link_hash_entry *) h->root.u.i.link;
 	}
       /* Such objects have symbols for each distance, which nobody asked for.  */
-      if (isa_is_padding (type) && info->discard == discard_sec_merge)
+      if ((isa_is_padding (type) || isa_is_shorter (type))
+	  && info->discard == discard_sec_merge)
 	info->discard = discard_l;
       /* It is done where linkers make code shorter; --no-relax or not.  */
-      if (isa_is_padding (type)
+      if (isa_is_padding (type) || isa_is_shorter (type))
+	info->relax_pass = 2;
+      if ((isa_is_padding (type) || isa_is_shorter (type))
 	  && (info->disable_target_specific_optimizations < 0
 	      || info->disable_target_specific_optimizations > 1))
 	{
@@ -841,38 +863,76 @@ isa_fill (bfd *abfd, bfd_byte *where, bfd_vma count)
   return count == 0;
 }
 
-/* Take COUNT bytes at AT out of SEC.  */
+/* COUNT bytes at AT that go, and all that go up to there.  */
+struct isa_gap
+{
+  bfd_vma at, count, before;
+};
 
-static bool
+/* How far what is at PLACE moves when the N GAPS go, which are in order.  */
+
+static bfd_vma
+isa_moved (const struct isa_gap *gaps, size_t n, bfd_vma place)
+{
+  size_t low = 0, high = n;
+
+  while (low < high)
+    {
+      size_t middle = low + (high - low) / 2;
+      if (gaps[middle].at < place)
+	low = middle + 1;
+      else
+	high = middle;
+    }
+  return low == 0 ? 0 : gaps[low - 1].before;
+}
+
+/* Take the N GAPS out of SEC, all at once: a kernel has a section with more than
+   ten thousand.  */
+
+static void
 isa_delete (bfd *abfd, asection *sec, bfd_byte *contents,
 	    Elf_Internal_Rela *relocs, Elf_Internal_Sym *local_syms,
-	    bfd_vma at, bfd_vma count)
+	    struct isa_gap *gaps, size_t n)
 {
   Elf_Internal_Shdr *symtab_hdr = &elf_symtab_hdr (abfd);
   unsigned index = _bfd_elf_section_from_bfd_section (abfd, sec);
   struct elf_link_hash_entry **sym_hashes = elf_sym_hashes (abfd);
   size_t globals = (symtab_hdr->sh_size / get_elf_backend_data (abfd)->s->sizeof_sym
 		    - symtab_hdr->sh_info);
+  bfd_vma old_size = sec->size;
+  bfd_byte *to;
 
-  /* Where a symbol is now, and how large.  */
+  /* Where a symbol is now, and how large.  One after the section is no label, but
+     was said to be so far from one.  */
 #define ISA_MOVE(VALUE, SIZE)						\
-  do									\
+  if ((VALUE) <= old_size)						\
     {									\
-      if ((VALUE) > at)							\
-	(VALUE) -= count;						\
-      else if ((VALUE) + (SIZE) > at)					\
-	(SIZE) -= count;						\
-    }									\
-  while (0)
+      bfd_vma from = (VALUE), end = from + (SIZE);			\
+      (VALUE) = from - isa_moved (gaps, n, from);			\
+      (SIZE) = end - isa_moved (gaps, n, end) - (VALUE);		\
+    }
 
-  memmove (contents + at, contents + at + count, sec->size - at - count);
-  sec->size -= count;
+  if (n == 0)
+    return;
+  to = contents + gaps[0].at;
+  for (size_t i = 0; i < n; i++)
+    {
+      bfd_vma from = gaps[i].at + gaps[i].count;
+      bfd_vma end = i + 1 < n ? gaps[i + 1].at : sec->size;
+
+      memmove (to, contents + from, end - from);
+      to += end - from;
+      gaps[i].before = gaps[i].count + (i == 0 ? 0 : gaps[i - 1].before);
+    }
+  sec->size -= gaps[n - 1].before;
   for (Elf_Internal_Rela *rel = relocs; rel < relocs + sec->reloc_count; rel++)
-    if (rel->r_offset > at)
-      rel->r_offset -= count;
+    rel->r_offset -= isa_moved (gaps, n, rel->r_offset);
   for (unsigned i = 0; i < symtab_hdr->sh_info; i++)
     if (local_syms[i].st_shndx == index)
-      ISA_MOVE (local_syms[i].st_value, local_syms[i].st_size);
+      {
+	ISA_MOVE (local_syms[i].st_value, local_syms[i].st_size)
+      }
   for (size_t i = 0; i < globals; i++)
     {
       struct elf_link_hash_entry *h = sym_hashes[i];
@@ -888,80 +948,286 @@ isa_delete (bfd *abfd, asection *sec, bfd_byte *contents,
 	for (size_t k = 0; k < i && !again; k++)
 	  again = sym_hashes[k] == h;
       if (!again)
-	ISA_MOVE (h->root.u.def.value, h->size);
+	{
+	  ISA_MOVE (h->root.u.def.value, h->size)
+	}
     }
 #undef ISA_MOVE
-  return true;
 }
 
-/* Finish the alignments in SEC that an assembler left to us, since code before
-   them may get shorter: it is as long as it may have to be.  The section itself
-   is aligned as much, so this does not depend on where it goes.  */
+/* Where the symbol of REL is, in *PLACE, and in which section; NULL if that is not
+   known, or not here.  */
+
+static asection *
+isa_target (bfd *abfd, struct bfd_link_info *info, const Elf_Internal_Rela *rel,
+	    Elf_Internal_Sym *local_syms, bfd_vma *place)
+{
+  Elf_Internal_Shdr *symtab_hdr = &elf_symtab_hdr (abfd);
+  unsigned long symndx = ELF_R_SYM (rel->r_info);
+  asection *sec;
+  bfd_vma value;
+
+  if (symndx < symtab_hdr->sh_info)
+    {
+      const Elf_Internal_Sym *sym = &local_syms[symndx];
+
+      sec = bfd_section_from_elf_index (abfd, sym->st_shndx);
+      value = sym->st_value;
+      if (sec != NULL && sec->sec_info_type == SEC_INFO_TYPE_MERGE)
+	return NULL;
+    }
+  else
+    {
+      struct elf_link_hash_entry *h
+	= elf_sym_hashes (abfd)[symndx - symtab_hdr->sh_info];
+
+      while (h->root.type == bfd_link_hash_indirect
+	     || h->root.type == bfd_link_hash_warning)
+	h = (struct elf_link_hash_entry *) h->root.u.i.link;
+      if ((h->root.type != bfd_link_hash_defined
+	   && h->root.type != bfd_link_hash_defweak)
+	  || h->type == STT_GNU_IFUNC || isa_is_elsewhere (info, h))
+	return NULL;
+      sec = h->root.u.def.section;
+      value = h->root.u.def.value;
+    }
+  if (sec == NULL || sec->output_section == NULL || bfd_is_und_section (sec))
+    return NULL;
+  *place = (sec->output_section->vma + sec->output_offset + value
+	    + rel->r_addend);
+  return sec;
+}
+
+/* The relocation for the distance in a short jump, not in a branch: the second.  */
+
+static int
+isa_short_jump_type (void)
+{
+  int type = -1;
+
+  for (unsigned i = 0, n = 0; i < isa_tables.ndata_relocations && n < 2; i++)
+    if (isa_tables.data_relocations[i].kind == ISA_DATA_SHORT)
+      {
+	type = isa_tables.data_relocations[i].elf_type;
+	n++;
+      }
+  return type;
+}
+
+/* REL in SEC is for a call in two words, or for the one that is left of them.  If
+   something smaller reaches what it calls, put that there; return how many bytes
+   there are too many now.  */
+
+static unsigned
+isa_shrink_call (bfd *abfd, asection *sec, struct bfd_link_info *info,
+		 Elf_Internal_Rela *rel, bfd_byte *contents,
+		 Elf_Internal_Sym *local_syms)
+{
+  unsigned type = ELF_R_TYPE (rel->r_info);
+  bool is_two = isa_second_of[type] >= 0;
+  bfd_byte *where = contents + rel->r_offset;
+  bfd_vma target, margin = 0;
+  asection *to;
+  int64_t distance;
+  uint64_t bits;
+  unsigned word;
+
+  if (rel->r_offset + (is_two ? 2 : 1) * ISA_INSN_BYTES > sec->size)
+    return 0;
+  to = isa_target (abfd, info, rel, local_syms, &target);
+  if (to == NULL)
+    return 0;
+  distance = isa_address (target - (sec->output_section->vma
+				    + sec->output_offset + rel->r_offset));
+
+  /* Alignments between here and there may still grow, when code before one gets
+     shorter: by less than the largest of them.  */
+  if (to->output_section == sec->output_section)
+    margin = (bfd_vma) 1 << sec->output_section->alignment_power;
+  else
+    for (asection *o = info->output_bfd->sections; o != NULL; o = o->next)
+      if ((o->flags & SEC_ALLOC) != 0
+	  && margin < (bfd_vma) 1 << o->alignment_power)
+	margin = (bfd_vma) 1 << o->alignment_power;
+  distance += distance < 0 ? -margin : margin;
+  /* A place that stays where it is gets further away when code before this gets
+     shorter: at most, by all of it.  */
+  if (distance > 0
+      && (bfd_is_abs_section (to)
+	  || (target - to->output_section->vma - to->output_offset > to->size)))
+    distance += sec->output_offset + rel->r_offset;
+
+  for (unsigned i = 0; i < isa_tables.ndirect_jumps; i++)
+    {
+      const struct isa_direct_jump *jump = &isa_tables.direct_jumps[i];
+      const struct isa_instruction *from
+	= &isa_tables.instructions[jump->indirect];
+      const struct isa_instruction *to_insn
+	= &isa_tables.instructions[jump->direct];
+      const struct isa_fixup *fixup = &isa_tables.fixups[jump->fixup];
+      uint64_t old = isa_get (abfd, ISA_INSN_BYTES,
+			      where + (is_two ? ISA_INSN_BYTES : 0));
+
+      if (fixup->elf_type <= 0)
+	continue;
+      if (!is_two)
+	{
+	  if ((int) type != fixup->elf_type)
+	    continue;
+	}
+      else if ((old & from->mask) != from->match)
+	continue;
+      else
+	{
+	  old = isa_insert (jump->to, to_insn->match,
+			    isa_extract (jump->from, old));
+	  if (to_insn->legal && !to_insn->legal (old))
+	    continue;
+	}
+      /* The distance is filled in at the end.  */
+      if (!isa_fits (fixup->field, fixup->shift, fixup->is_signed,
+		     distance & -((int64_t) 1 << fixup->shift), &bits))
+	continue;
+      if (ISA_SHORT_BYTES && isa_short_jump_type () > 0
+	  && (elf_elfheader (abfd)->e_flags & ISA_ELF_FLAGS) == ISA_ELF_FLAGS
+	  && isa_tables.shorts.shorten (isa_insert (fixup->field, old, bits), 0,
+					-1, &word) >= 0)
+	{
+	  isa_put (abfd, ISA_SHORT_BYTES, word, where);
+	  rel->r_info = ELF_R_INFO (ELF_R_SYM (rel->r_info),
+				    isa_short_jump_type ());
+	  return (is_two ? 2 : 1) * ISA_INSN_BYTES - ISA_SHORT_BYTES;
+	}
+      if (!is_two)
+	return 0;
+      isa_put (abfd, ISA_INSN_BYTES, old, where);
+      rel->r_info = ELF_R_INFO (ELF_R_SYM (rel->r_info), fixup->elf_type);
+      return ISA_INSN_BYTES;
+    }
+  return 0;
+}
+
+static int
+isa_compare_relocs (const void *a, const void *b)
+{
+  const Elf_Internal_Rela *x = a, *y = b;
+
+  return (x->r_offset != y->r_offset ? (x->r_offset < y->r_offset ? -1 : 1)
+	  : x < y ? -1 : x > y);
+}
+
+/* Make code in SEC shorter, where an assembler says that this is all right: calls,
+   as long as that changes anything, and at last what fills the space before
+   something aligned, which is as long as it may have to be.  The section itself is
+   aligned as much, so this does not depend on where it goes.  */
 
 static bool
 isa_relax_section (bfd *abfd, asection *sec, struct bfd_link_info *info,
 		   bool *again)
 {
   Elf_Internal_Shdr *symtab_hdr = &elf_symtab_hdr (abfd);
-  Elf_Internal_Rela *relocs;
-  Elf_Internal_Sym *local_syms = NULL;
-  bfd_byte *contents = NULL;
-  bool ok = true;
+  Elf_Internal_Rela *relocs, *relend;
+  Elf_Internal_Sym *local_syms;
+  bfd_byte *contents;
+  struct isa_gap *gaps;
+  size_t ngaps = 0;
+  bfd_vma gone = 0;
+  bool is_last = info->relax_pass != 0, any = false, in_order = true, ok = true;
 
   *again = false;
   if (bfd_link_relocatable (info) || (sec->flags & SEC_RELOC) == 0
-      || (sec->flags & SEC_CODE) == 0 || sec->reloc_count == 0)
+      || (sec->flags & SEC_CODE) == 0 || sec->reloc_count == 0
+      || (!is_last && (isa_no_relax || isa_is_aligned)))
     return true;
+  isa_is_aligned |= is_last;
   relocs = _bfd_elf_link_read_relocs (abfd, sec, NULL, NULL, true);
   if (relocs == NULL)
     return false;
   /* They and the rest stay as they are here from now on.  */
   elf_section_data (sec)->relocs = relocs;
+  relend = relocs + sec->reloc_count;
+  isa_init_howtos ();
 
-  for (Elf_Internal_Rela *rel = relocs; rel < relocs + sec->reloc_count; rel++)
+  for (Elf_Internal_Rela *rel = relocs; rel < relend; rel++)
     {
-      bfd_vma alignment = 1, needed, there = rel->r_addend;
+      unsigned type = ELF_R_TYPE (rel->r_info);
 
-      if (!isa_is_padding (ELF_R_TYPE (rel->r_info)))
-	continue;
-      if (contents == NULL)
-	{
-	  contents = elf_section_data (sec)->this_hdr.contents;
-	  if (contents == NULL
-	      && !bfd_malloc_and_get_section (abfd, sec, &contents))
-	    return false;
-	  elf_section_data (sec)->this_hdr.contents = contents;
-	  local_syms = (Elf_Internal_Sym *) symtab_hdr->contents;
-	  if (local_syms == NULL && symtab_hdr->sh_info != 0)
-	    {
-	      local_syms = bfd_elf_get_elf_syms (abfd, symtab_hdr,
-						 symtab_hdr->sh_info, 0, NULL,
-						 NULL, NULL);
-	      if (local_syms == NULL)
-		return false;
-	      symtab_hdr->contents = (bfd_byte *) local_syms;
-	    }
-	}
-      while (alignment <= there)
-	alignment *= 2;
-      needed = -rel->r_offset & (alignment - 1);
-      if (rel->r_offset + there > sec->size || needed > there
-	  || alignment > (bfd_vma) 1 << sec->alignment_power
-	  || !isa_fill (abfd, contents + rel->r_offset, needed)
-	  || !isa_delete (abfd, sec, contents, relocs, local_syms,
-			  rel->r_offset + needed, there - needed))
-	{
-	  _bfd_error_handler
-	    /* xgettext:c-format */
-	    (_("%pB(%pA+%#" PRIx64 "): %" PRIu64 " bytes cannot align what is"
-	       " after them"),
-	     abfd, sec, (uint64_t) rel->r_offset, (uint64_t) there);
-	  bfd_set_error (bfd_error_bad_value);
-	  ok = false;
-	}
-      rel->r_info = ELF_R_INFO (0, 0);
-      rel->r_addend = 0;
+      any |= is_last ? isa_is_padding (type) : isa_is_shorter (type);
+      in_order &= rel == relocs || rel[-1].r_offset <= rel->r_offset;
     }
+  if (!any)
+    return true;
+  if (!in_order)
+    qsort (relocs, sec->reloc_count, sizeof (*relocs), isa_compare_relocs);
+
+  contents = elf_section_data (sec)->this_hdr.contents;
+  if (contents == NULL && !bfd_malloc_and_get_section (abfd, sec, &contents))
+    return false;
+  elf_section_data (sec)->this_hdr.contents = contents;
+  local_syms = (Elf_Internal_Sym *) symtab_hdr->contents;
+  if (local_syms == NULL && symtab_hdr->sh_info != 0)
+    {
+      local_syms = bfd_elf_get_elf_syms (abfd, symtab_hdr, symtab_hdr->sh_info, 0,
+					 NULL, NULL, NULL);
+      if (local_syms == NULL)
+	return false;
+      symtab_hdr->contents = (bfd_byte *) local_syms;
+    }
+  gaps = bfd_malloc (sec->reloc_count * sizeof (*gaps));
+  if (gaps == NULL)
+    return false;
+
+  for (Elf_Internal_Rela *rel = relocs; rel < relend; rel++)
+    if (!is_last)
+      {
+	/* The two words, and that they may shrink, are two relocations.  */
+	unsigned count;
+
+	if (rel + 1 == relend || !isa_is_shorter (ELF_R_TYPE (rel[1].r_info))
+	    || rel[1].r_offset != rel->r_offset
+	    || isa_howto (ELF_R_TYPE (rel->r_info)) == NULL)
+	  continue;
+	count = isa_shrink_call (abfd, sec, info, rel, contents, local_syms);
+	if (count != 0)
+	  {
+	    gaps[ngaps].count = count;
+	    gaps[ngaps++].at
+	      = (rel->r_offset
+		 + (isa_data_of[ELF_R_TYPE (rel->r_info)] >= 0
+		    ? ISA_SHORT_BYTES : ISA_INSN_BYTES));
+	    *again = true;
+	  }
+      }
+    else if (isa_is_padding (ELF_R_TYPE (rel->r_info)))
+      {
+	bfd_vma alignment = 1, needed, there = rel->r_addend;
+
+	while (alignment <= there)
+	  alignment *= 2;
+	needed = -(rel->r_offset - gone) & (alignment - 1);
+	if (rel->r_offset + there > sec->size || needed > there
+	    || alignment > (bfd_vma) 1 << sec->alignment_power
+	    || !isa_fill (abfd, contents + rel->r_offset, needed))
+	  {
+	    _bfd_error_handler
+	      /* xgettext:c-format */
+	      (_("%pB(%pA+%#" PRIx64 "): %" PRIu64 " bytes cannot align what is"
+		 " after them"),
+	       abfd, sec, (uint64_t) rel->r_offset, (uint64_t) there);
+	    bfd_set_error (bfd_error_bad_value);
+	    ok = false;
+	  }
+	else if (needed != there)
+	  {
+	    gaps[ngaps].at = rel->r_offset + needed;
+	    gaps[ngaps++].count = there - needed;
+	    gone += there - needed;
+	  }
+	rel->r_info = ELF_R_INFO (0, 0);
+	rel->r_addend = 0;
+      }
+  isa_delete (abfd, sec, contents, relocs, local_syms, gaps, ngaps);
+  free (gaps);
   return ok;
 }
 
@@ -1281,7 +1547,7 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 	    = isa_tables.data_relocations[isa_data_of[type]].kind;
 	  unsigned bits = howto->bitsize;
 
-	  if (kind == ISA_DATA_HINT)
+	  if (kind == ISA_DATA_HINT || kind == ISA_DATA_SHORTER)
 	    continue;
 	  if (kind == ISA_DATA_PADDING)
 	    wrong = _("this alignment is not finished");
