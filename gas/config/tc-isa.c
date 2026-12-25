@@ -1076,8 +1076,9 @@ emit_call (const struct made *made)
 
 static void put_nops (char *, unsigned);
 
-/* An alignment to 1 << POWER in code, after code that may get shorter: as many
-   instructions that do nothing as it may take, and the linker removes the rest.  */
+/* An alignment to 1 << POWER in code: as many instructions that do nothing as it
+   may take, and the linker removes the rest.  Also where nothing before may get
+   shorter: `ld -r' may put other code there.  */
 
 bool
 isa_do_align (int power, const char *fill ATTRIBUTE_UNUSED)
@@ -1085,9 +1086,7 @@ isa_do_align (int power, const char *fill ATTRIBUTE_UNUSED)
   unsigned size;
   char *where;
 
-  if (!may_shrink || !subseg_text_p (now_seg)
-      || (!seg_info (now_seg)->tc_segment_info_data.shrinks && now_subseg == 0)
-      || (1u << power) <= ISA_CODE_UNIT)
+  if (!may_shrink || !subseg_text_p (now_seg) || (1u << power) <= ISA_CODE_UNIT)
     return false;
   /* After data in code.  */
   frag_align (ffs (ISA_CODE_UNIT) - 1, 0, 0);
@@ -1718,18 +1717,17 @@ isa_changes_fix (const symbolS *symbol, const fixS *fix)
 	      != fix->fx_frag->tc_frag_data.shrinks_before));
 }
 
-/* May the symbol of FIX become that of its section, and a number?  */
+/* May the symbol of FIX become that of its section, and a number?  Not in code, if
+   the linker may make any shorter: by `ld -r' this section may get such code, too.  */
 
 bool
 isa_fix_adjustable (const fixS *fix)
 {
-  segment_info_type *info;
+  segT sec = S_GET_SEGMENT (fix->fx_addsy);
 
-  if (fix->fx_r_type > BFD_RELOC_UNUSED)
-    return false;
-  info = SEG_NORMAL (S_GET_SEGMENT (fix->fx_addsy))
-	 ? seg_info (S_GET_SEGMENT (fix->fx_addsy)) : NULL;
-  return info == NULL || !info->tc_segment_info_data.shrinks;
+  return (fix->fx_r_type <= BFD_RELOC_UNUSED
+	  && !(ISA_SHRINKS && SEG_NORMAL (sec)
+	       && (bfd_section_flags (sec) & SEC_CODE) != 0));
 }
 
 static void
