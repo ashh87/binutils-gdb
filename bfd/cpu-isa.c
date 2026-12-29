@@ -26,12 +26,15 @@
 #define ISA_TABLES_DATA
 #include "isa-tables.h"
 
-/* Linker scripts of programs for the machine name it.  */
+/* Linker scripts of programs for the machine name it; and so does who runs
+   them for gdb, as "riscv:rv32".  */
 
 static bool
 isa_scan (const bfd_arch_info_type *info, const char *string)
 {
-  return (strcasecmp (string, ISA_ELF_NAME) == 0
+  size_t n = sizeof ISA_ELF_NAME - 1;
+  return ((strncasecmp (string, ISA_ELF_NAME, n) == 0
+	   && (string[n] == '\0' || string[n] == ':'))
 	  || bfd_default_scan (info, string));
 }
 

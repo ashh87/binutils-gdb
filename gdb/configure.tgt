@@ -267,6 +267,11 @@ frv-*-*)
 	gdb_target_obs="frv-tdep.o frv-linux-tdep.o linux-tdep.o solib-frv.o"
 	;;
 
+isa-*-*)
+	# Target: an instruction set from a description
+	gdb_target_obs="isa-tdep.o"
+	;;
+
 moxie-*-elf | moxie-*-moxiebox | moxie-*-rtems*)
 	gdb_target_obs="moxie-tdep.o"
 	;;

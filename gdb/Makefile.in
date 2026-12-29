@@ -837,6 +837,7 @@ ALL_TARGET_OBS = \
 	i386-windows-tdep.o \
 	i387-tdep.o \
 	iq2000-tdep.o \
+	isa-tdep.o \
 	linux-record.o \
 	linux-tdep.o \
 	lm32-tdep.o \
