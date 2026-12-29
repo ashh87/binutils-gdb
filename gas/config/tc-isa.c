@@ -1078,7 +1078,8 @@ static void put_nops (char *, unsigned);
 
 /* An alignment to 1 << POWER in code: as many instructions that do nothing as it
    may take, and the linker removes the rest.  Also where nothing before may get
-   shorter: `ld -r' may put other code there.  */
+   shorter: `ld -r' may put other code there.  And if something does, `.option
+   norelax' does not keep this in its place.  */
 
 bool
 isa_do_align (int power, const char *fill ATTRIBUTE_UNUSED)
@@ -1086,7 +1087,8 @@ isa_do_align (int power, const char *fill ATTRIBUTE_UNUSED)
   unsigned size;
   char *where;
 
-  if (!may_shrink || !subseg_text_p (now_seg) || (1u << power) <= ISA_CODE_UNIT)
+  if ((!may_shrink && !seg_info (now_seg)->tc_segment_info_data.shrinks)
+      || !subseg_text_p (now_seg) || (1u << power) <= ISA_CODE_UNIT)
     return false;
   /* After data in code.  */
   frag_align (ffs (ISA_CODE_UNIT) - 1, 0, 0);
@@ -1857,6 +1859,12 @@ find_changing (bfd *abfd ATTRIBUTE_UNUSED, asection *sec,
 	  const expressionS *e;
 	  struct number *number;
 
+	  if (frag->fr_type == rs_org && frag->tc_frag_data.shrinks_before != 0
+	      && (frag->fr_symbol == NULL
+		  || S_GET_SEGMENT (frag->fr_symbol) == absolute_section))
+	    as_bad_where (frag->fr_file, frag->fr_line,
+			  _("the linker may change how far this is from the"
+			    " start: put `.option norelax' before the code"));
 	  if (frag->fr_symbol == NULL
 	      || (frag->fr_type != rs_leb128 && frag->fr_type != rs_cfa
 		  && frag->fr_type != rs_space && frag->fr_type != rs_org))
