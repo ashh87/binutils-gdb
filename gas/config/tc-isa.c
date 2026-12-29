@@ -98,11 +98,44 @@ md_show_usage (FILE *stream)
 
 /*** Tables.  ***/
 
+static bfd_reloc_code_real_type kind_code (enum isa_data_kind, unsigned);
+
+/* The places of thread-local variables among those of their file, in BYTES each:
+   for a debugger.  */
+
+static void
+place_cons (int bytes)
+{
+  do
+    {
+      expressionS e;
+      char *where;
+
+      expression (&e);
+      if (e.X_op != O_symbol)
+	{
+	  as_bad (_("this is not a thread-local variable"));
+	  ignore_rest_of_line ();
+	  return;
+	}
+      S_SET_THREAD_LOCAL (e.X_add_symbol);
+      where = frag_more (bytes);
+      memset (where, 0, bytes);
+      fix_new_exp (frag_now, where - frag_now->fr_literal, bytes, &e, false,
+		   kind_code (ISA_DATA_PLACE, 8 * bytes));
+    }
+  while (*input_line_pointer++ == ',');
+  input_line_pointer--;
+  demand_empty_rest_of_line ();
+}
+
 /* gas has .8byte, .4byte and the like.  */
 const pseudo_typeS md_pseudo_table[] =
 {
   {"float16", float_cons, 'h'},
   {"bfloat16", float_cons, 'b'},
+  {"dtprelword", place_cons, 4},
+  {"dtpreldword", place_cons, 8},
   {NULL, NULL, 0}
 };
 

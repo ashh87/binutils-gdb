@@ -1558,6 +1558,8 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 	    continue;
 	  if (kind == ISA_DATA_PADDING)
 	    wrong = _("this alignment is not finished");
+	  else if (kind == ISA_DATA_PLACE)
+	    value = isa_thread_offset (info, value) - ISA_ELF_BIAS;
 	  else if (kind == ISA_DATA_SHORT)
 	    overflow = !isa_jump_short (input_bfd, where, value - here);
 	  else if (isa_is_part (type))
