@@ -271,6 +271,14 @@ struct isa_symbol
   union gotplt_union pair;
 };
 
+/* What the relocation that lets a linker make code shorter has as its addend once
+   that is decided for a part of an address: this one is not needed, or it is added
+   to the global pointer.  */
+enum { ISA_GOES = 1, ISA_IS_NEAR = 2 };
+
+/* Is it decided for which addresses the global pointer is used?  */
+static bool isa_has_near;
+
 /* --no-relax: do not change instructions.  */
 static bool isa_no_relax;
 
@@ -1123,6 +1131,324 @@ isa_sort_relocs (Elf_Internal_Rela *relocs, Elf_Internal_Rela *end)
     }
 }
 
+/* The relocation of the instruction at OFFSET that has the other part of an
+   address relative to it.  Relocations are in the order of their places,
+   mostly.  */
+
+static Elf_Internal_Rela *
+isa_find_pair (Elf_Internal_Rela *relocs, unsigned count, bfd_vma offset)
+{
+  unsigned low = 0, high = count;
+
+  while (low < high)
+    {
+      unsigned middle = low + (high - low) / 2;
+      if (relocs[middle].r_offset < offset)
+	low = middle + 1;
+      else
+	high = middle;
+    }
+  for (unsigned n = 0; n < count; n++)
+    {
+      Elf_Internal_Rela *rel = &relocs[(low + n) % count];
+      const struct isa_relocation *relocation;
+
+      if (rel->r_offset != offset)
+	continue;
+      relocation = isa_relocation_of (ELF_R_TYPE (rel->r_info));
+      if (relocation != NULL && !relocation->is_paired
+	  && (relocation->is_relative || relocation->is_got))
+	return rel;
+    }
+  return NULL;
+}
+
+/*** Addresses near the global pointer.
+
+   Such a one needs no upper part: the instruction with the lower part takes the
+   global pointer for the register that has the other.  Only the relocations say which
+   instructions belong together, so this is decided for a symbol, once for all of an
+   object: when an assembler marks each that uses it, and all reach.  ***/
+
+/* What code does with a symbol.  */
+
+struct isa_use
+{
+  bfd_signed_vma low, high;	/* The least and the largest addend.  */
+  bool is_used, is_near, is_far;
+};
+
+static bool
+isa_global_pointer (struct bfd_link_info *info, bfd_vma *value, asection **sec)
+{
+  struct elf_link_hash_entry *h
+    = elf_link_hash_lookup (elf_hash_table (info), "__global_pointer$", false,
+			    false, true);
+
+  if (ISA_GLOBAL_POINTER < 0 || h == NULL
+      || (h->root.type != bfd_link_hash_defined
+	  && h->root.type != bfd_link_hash_defweak)
+      || h->root.u.def.section->output_section == NULL)
+    return false;
+  *sec = h->root.u.def.section->output_section;
+  *value = (h->root.u.def.value + (*sec)->vma
+	    + h->root.u.def.section->output_offset);
+  return true;
+}
+
+/* The relocations and the contents of SEC, which stay as they are changed here.  */
+
+static Elf_Internal_Rela *
+isa_keep_section (bfd *abfd, asection *sec, bfd_byte **contents)
+{
+  Elf_Internal_Rela *relocs
+    = _bfd_elf_link_read_relocs (abfd, sec, NULL, NULL, true);
+
+  if (relocs == NULL)
+    return NULL;
+  elf_section_data (sec)->relocs = relocs;
+  if (contents != NULL)
+    {
+      *contents = elf_section_data (sec)->this_hdr.contents;
+      if (*contents == NULL && !bfd_malloc_and_get_section (abfd, sec, contents))
+	return NULL;
+      elf_section_data (sec)->this_hdr.contents = *contents;
+    }
+  return relocs;
+}
+
+/* Which part of an address is REL for: 0 for none, 1 for the upper and 2 for the
+   lower.  Then *SYMBOL is the relocation with the symbol, which for the second of a
+   pair is at the label that it names, or NULL if that is not there; *BASE is the field
+   of the register that the lower part is added to; and *IS_MARKED: may this be
+   changed?  */
+
+static int
+isa_part_of_address (bfd *abfd, asection *sec, Elf_Internal_Rela *rel,
+		     Elf_Internal_Sym *local_syms, Elf_Internal_Rela **symbol,
+		     unsigned *base, bool *is_marked)
+{
+  Elf_Internal_Rela *relend = elf_section_data (sec)->relocs + sec->reloc_count;
+  unsigned type = ELF_R_TYPE (rel->r_info);
+  const struct isa_relocation *relocation = isa_relocation_of (type);
+  uint64_t word;
+
+  if (relocation == NULL || isa_second_of[type] >= 0 || relocation->is_got
+      || relocation->is_thread
+      || rel->r_offset + ISA_INSN_BYTES > sec->size)
+    return 0;
+  *symbol = rel;
+  if (relocation->is_paired)
+    {
+      unsigned long symndx = ELF_R_SYM (rel->r_info);
+      Elf_Internal_Rela *relocs;
+      asection *there;
+
+      *symbol = NULL;
+      if (symndx < elf_symtab_hdr (abfd).sh_info
+	  && (there = bfd_section_from_elf_index
+	      (abfd, local_syms[symndx].st_shndx)) != NULL
+	  && (there->flags & SEC_RELOC) != 0
+	  && (relocs = isa_keep_section (abfd, there, NULL)) != NULL)
+	*symbol = isa_find_pair (relocs, there->reloc_count,
+				 local_syms[symndx].st_value);
+      if (*symbol == NULL)
+	return 0;
+      type = ELF_R_TYPE ((*symbol)->r_info);
+      if (isa_relocation_of (type)->is_got || isa_relocation_of (type)->is_thread
+	  || isa_second_of[type] >= 0)
+	return 0;
+    }
+  *is_marked = (rel + 1 < relend && isa_is_shorter (ELF_R_TYPE (rel[1].r_info))
+		&& rel[1].r_offset == rel->r_offset);
+  word = isa_get (abfd, ISA_INSN_BYTES,
+		  elf_section_data (sec)->this_hdr.contents + rel->r_offset);
+  for (unsigned i = 0; i < isa_tables.nlower_parts; i++)
+    {
+      const struct isa_instruction *insn
+	= &isa_tables.instructions[isa_tables.lower_parts[i].instruction];
+
+      *base = isa_tables.lower_parts[i].base;
+      if ((word & insn->mask) == insn->match)
+	return 2;
+    }
+  for (unsigned i = 0; i < isa_tables.nupper_parts; i++)
+    {
+      const struct isa_instruction *insn
+	= &isa_tables.instructions[isa_tables.upper_parts[i]];
+
+      if ((word & insn->mask) == insn->match)
+	return 1;
+    }
+  *is_marked = false;
+  return 1;
+}
+
+/* Do all places from LOW to HIGH, of the symbol of REL, reach the global pointer,
+   whatever else changes?  */
+
+static bool
+isa_is_near (bfd *abfd, struct bfd_link_info *info, const struct isa_use *use,
+	     Elf_Internal_Rela *rel, Elf_Internal_Sym *local_syms)
+{
+  bfd_vma pointer, value, first, last;
+  bfd_signed_vma reach, margin = 0;
+  asection *near, *sec;
+  Elf_Internal_Rela symbol = *rel;
+
+  symbol.r_addend = 0;
+  sec = isa_target (abfd, info, &symbol, local_syms, &value);
+  if (sec == NULL || bfd_is_abs_section (sec) || (sec->flags & SEC_MERGE) != 0
+      || !isa_global_pointer (info, &pointer, &near)
+      || (value == pointer && sec->output_section == near
+	  && use->low == 0 && use->high == 0)
+      || (info->relro && value >= info->relro_start && value < info->relro_end))
+    return false;
+  /* Code may get shorter, and what is aligned may move against what is not.  */
+  sec = sec->output_section;
+  first = sec->vma < pointer ? sec->vma : pointer;
+  last = value > pointer ? value : pointer;
+  if ((sec->flags & SEC_CODE) != 0)
+    return false;
+  if (sec != near)
+    for (asection *o = info->output_bfd->sections; o != NULL; o = o->next)
+      if ((o->flags & SEC_ALLOC) != 0 && o->vma <= last
+	  && o->vma + o->size > first)
+	{
+	  if ((o->flags & SEC_CODE) != 0)
+	    return false;
+	  if (o->vma > first && margin >> o->alignment_power == 0)
+	    margin = ((bfd_signed_vma) 1 << o->alignment_power) - 1;
+	}
+  reach = (bfd_signed_vma) 1
+	  << (isa_tables.fields[isa_tables.fixups[isa_fixup_of
+	      [ELF_R_TYPE (rel->r_info)]].field].width - 1);
+  value = isa_address (value - pointer);
+  return ((bfd_signed_vma) value + use->low - margin >= -reach
+	  && (bfd_signed_vma) value + use->high + margin < reach);
+}
+
+/* Decide for the symbols of ABFD, and change what uses those that are near.  Upper
+   parts go later, with what else there is too many of in a section.  */
+
+static bool
+isa_use_global_pointer (bfd *abfd, struct bfd_link_info *info)
+{
+  Elf_Internal_Shdr *symtab_hdr = &elf_symtab_hdr (abfd);
+  Elf_Internal_Sym *local_syms = (Elf_Internal_Sym *) symtab_hdr->contents;
+  size_t n = symtab_hdr->sh_size / get_elf_backend_data (abfd)->s->sizeof_sym;
+  struct isa_use *uses;
+
+  if (n == 0)
+    return true;
+  if (local_syms == NULL && symtab_hdr->sh_info != 0)
+    {
+      local_syms = bfd_elf_get_elf_syms (abfd, symtab_hdr, symtab_hdr->sh_info, 0,
+					 NULL, NULL, NULL);
+      if (local_syms == NULL)
+	return false;
+      symtab_hdr->contents = (bfd_byte *) local_syms;
+    }
+  uses = bfd_zmalloc (n * sizeof (*uses));
+  if (uses == NULL)
+    return false;
+  /* First look at them all, with 0; then decide, at a lower part, whose field says
+     how far it reaches; and then change them.  */
+  for (int step = 0; step < 3; step++)
+    for (asection *sec = abfd->sections; sec != NULL; sec = sec->next)
+      {
+	bfd_byte *contents;
+	Elf_Internal_Rela *relocs;
+
+	if ((sec->flags & SEC_RELOC) == 0 || (sec->flags & SEC_CODE) == 0
+	    || sec->reloc_count == 0 || sec->output_section == NULL
+	    || discarded_section (sec))
+	  continue;
+	relocs = isa_keep_section (abfd, sec, &contents);
+	if (relocs == NULL)
+	  {
+	    free (uses);
+	    return false;
+	  }
+	for (unsigned i = 0; i < sec->reloc_count; i++)
+	  {
+	    Elf_Internal_Rela *rel = &relocs[i], *symbol;
+	    struct isa_use *use;
+	    unsigned base;
+	    bool is_marked;
+	    int part = isa_part_of_address (abfd, sec, rel, local_syms, &symbol,
+					    &base, &is_marked);
+
+	    if (part == 0)
+	      continue;
+	    use = &uses[ELF_R_SYM (symbol->r_info)];
+	    if (step == 0)
+	      {
+		bfd_signed_vma addend = symbol->r_addend;
+
+		if (!use->is_used || addend < use->low)
+		  use->low = addend;
+		if (!use->is_used || addend > use->high)
+		  use->high = addend;
+		use->is_used = true;
+		use->is_far |= !is_marked || (symbol != rel && rel->r_addend != 0);
+	      }
+	    else if (step == 1)
+	      {
+		if (part == 2 && !use->is_far)
+		  {
+		    Elf_Internal_Rela one = *symbol;
+
+		    one.r_info = ELF_R_INFO (ELF_R_SYM (symbol->r_info),
+					     ELF_R_TYPE (rel->r_info));
+		    use->is_near = isa_is_near (abfd, info, use, &one, local_syms);
+		    use->is_far = !use->is_near;
+		  }
+	      }
+	    else if (!use->is_near || use->is_far)
+	      ;
+	    else if (part == 1)
+	      rel[1].r_addend = ISA_GOES;
+	    else
+	      {
+		uint64_t word = isa_get (abfd, ISA_INSN_BYTES,
+					 contents + rel->r_offset);
+
+		isa_put (abfd, ISA_INSN_BYTES,
+			 isa_insert (base, word, ISA_GLOBAL_POINTER),
+			 contents + rel->r_offset);
+		rel[1].r_addend = ISA_IS_NEAR;
+	      }
+	  }
+      }
+  /* Now nothing asks for the pairs any more.  */
+  for (asection *sec = abfd->sections; sec != NULL; sec = sec->next)
+    if ((sec->flags & SEC_RELOC) != 0 && (sec->flags & SEC_CODE) != 0
+	&& sec->reloc_count != 0 && sec->output_section != NULL
+	&& !discarded_section (sec))
+      {
+	Elf_Internal_Rela *relocs = elf_section_data (sec)->relocs;
+
+	for (unsigned i = 0; i + 1 < sec->reloc_count; i++)
+	  if (relocs[i + 1].r_addend == ISA_IS_NEAR
+	      && isa_is_shorter (ELF_R_TYPE (relocs[i + 1].r_info))
+	      && isa_relocation_of (ELF_R_TYPE (relocs[i].r_info))->is_paired)
+	    {
+	      Elf_Internal_Rela *symbol;
+	      unsigned base;
+	      bool is_marked;
+
+	      isa_part_of_address (abfd, sec, &relocs[i], local_syms, &symbol,
+				   &base, &is_marked);
+	      relocs[i].r_info = ELF_R_INFO (ELF_R_SYM (symbol->r_info),
+					     ELF_R_TYPE (relocs[i].r_info));
+	      relocs[i].r_addend = symbol->r_addend;
+	    }
+      }
+  free (uses);
+  return true;
+}
+
 /* Make code in SEC shorter, where an assembler says that this is all right: calls,
    as long as that changes anything, and at last what fills the space before
    something aligned, which is as long as it may have to be.  The section itself is
@@ -1147,6 +1473,22 @@ isa_relax_section (bfd *abfd, asection *sec, struct bfd_link_info *info,
       || (!is_last && (isa_no_relax || isa_is_aligned)))
     return true;
   isa_is_aligned |= is_last;
+  if (!isa_has_near)
+    {
+      bfd_vma pointer;
+      asection *near;
+
+      isa_has_near = true;
+      isa_init_howtos ();
+      if (!is_last && !bfd_link_pic (info) && !info->emitrelocations
+	  && isa_global_pointer (info, &pointer, &near))
+	for (bfd *b = info->input_bfds; b != NULL; b = b->link.next)
+	  if (bfd_get_flavour (b) == bfd_target_elf_flavour
+	      && elf_object_id (b) == elf_hash_table_id (elf_hash_table (info))
+	      && (b->flags & (DYNAMIC | BFD_LINKER_CREATED)) == 0
+	      && !isa_use_global_pointer (b, info))
+	    return false;
+    }
   relocs = _bfd_elf_link_read_relocs (abfd, sec, NULL, NULL, true);
   if (relocs == NULL)
     return false;
@@ -1194,6 +1536,15 @@ isa_relax_section (bfd *abfd, asection *sec, struct bfd_link_info *info,
 	    || rel[1].r_offset != rel->r_offset
 	    || isa_howto (ELF_R_TYPE (rel->r_info)) == NULL)
 	  continue;
+	if (rel[1].r_addend == ISA_GOES)
+	  {
+	    gaps[ngaps].count = ISA_INSN_BYTES;
+	    gaps[ngaps++].at = rel->r_offset;
+	    rel[0].r_info = rel[1].r_info = ELF_R_INFO (0, 0);
+	    rel[0].r_addend = rel[1].r_addend = 0;
+	    *again = true;
+	    continue;
+	  }
 	count = isa_shrink_call (abfd, sec, info, rel, contents, local_syms);
 	if (count != 0)
 	  {
@@ -1312,38 +1663,6 @@ isa_jump_short (bfd *abfd, bfd_byte *where, bfd_vma distance)
 	}
     }
   return false;
-}
-
-/* The relocation of the instruction at OFFSET that has the other part of an
-   address relative to it.  Relocations are in the order of their places,
-   mostly.  */
-
-static Elf_Internal_Rela *
-isa_find_pair (Elf_Internal_Rela *relocs, unsigned count, bfd_vma offset)
-{
-  unsigned low = 0, high = count;
-
-  while (low < high)
-    {
-      unsigned middle = low + (high - low) / 2;
-      if (relocs[middle].r_offset < offset)
-	low = middle + 1;
-      else
-	high = middle;
-    }
-  for (unsigned n = 0; n < count; n++)
-    {
-      Elf_Internal_Rela *rel = &relocs[(low + n) % count];
-      const struct isa_relocation *relocation;
-
-      if (rel->r_offset != offset)
-	continue;
-      relocation = isa_relocation_of (ELF_R_TYPE (rel->r_info));
-      if (relocation != NULL && !relocation->is_paired
-	  && (relocation->is_relative || relocation->is_got))
-	return rel;
-    }
-  return NULL;
 }
 
 /* If the instruction at WHERE jumps to TARGET through a register, and that is
@@ -1619,6 +1938,16 @@ isa_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
 	  if (relocation == NULL)
 	    overflow = !isa_fits (fixup->field, fixup->shift, fixup->is_signed,
 				  isa_address (value - here), &bits);
+	  else if (rel + 1 < relend && rel[1].r_addend == ISA_IS_NEAR
+		   && isa_is_shorter (ELF_R_TYPE (rel[1].r_info)))
+	    {
+	      bfd_vma pointer = 0;
+	      asection *near;
+
+	      isa_global_pointer (info, &pointer, &near);
+	      overflow = !isa_fits (fixup->field, 0, true,
+				    isa_address (value - pointer), &bits);
+	    }
 	  else
 	    {
 	      if (relocation->is_thread && !relocation->is_got)

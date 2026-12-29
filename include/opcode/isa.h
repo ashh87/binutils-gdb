@@ -243,6 +243,13 @@ struct isa_direct_jump
   unsigned fixup;		/* Of the direct one.  */
 };
 
+/* An instruction that adds the lower part of an address to a register.  */
+struct isa_lower_part
+{
+  unsigned instruction;
+  unsigned base;		/* The field of the register.  */
+};
+
 /* What makes another instruction of one.  */
 struct isa_variant
 {
@@ -296,6 +303,13 @@ struct isa_tables
   /* The upper part of a distance becomes that of an address.  */
   const struct isa_variant *uppers;
   unsigned nuppers;
+  /* What makes the upper part of an address, or of a distance, and nothing else;
+     and what adds the lower part to it.  With a register that has an address near by
+     the first is not needed.  */
+  const unsigned *upper_parts;
+  unsigned nupper_parts;
+  const struct isa_lower_part *lower_parts;
+  unsigned nlower_parts;
   const struct isa_field *fields;
   unsigned nfields;
   struct isa_short_forms shorts;

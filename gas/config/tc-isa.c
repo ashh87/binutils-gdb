@@ -976,7 +976,7 @@ build (const struct isa_form *form, const struct given *given,
    of them it is now.  A branch may be a FAR one: the opposite, over a jump.  */
 /* The last two are of one size here, and the linker makes them smaller: a call,
    of which JUMP_FIXUP is the number in the table of two words, and an alignment.  */
-enum jump_size { SHORT, LONG, FAR, CALL, ALIGNMENT, JUMP_SIZES };
+enum jump_size { SHORT, LONG, FAR, CALL, UPPER, ALIGNMENT, JUMP_SIZES };
 #define JUMP_SUBTYPE(FORM, FIXUP, SIZE) \
   ((((FORM) + 1) * isa_tables.nfixups + (FIXUP)) * JUMP_SIZES + (SIZE))
 #define JUMP_SIZE(SUBTYPE) ((enum jump_size) ((SUBTYPE) % JUMP_SIZES))
@@ -1107,6 +1107,69 @@ emit_call (const struct made *made)
   return true;
 }
 
+/* Is the relocation of FIXUP for a part of an address that does not have to be in
+   the global offset table, nor of a thread-local variable?  */
+
+static bool
+is_of_address (int fixup)
+{
+  int i = fixup < (int) isa_tables.nfixups ? isa_tables.fixups[fixup].relocation : -1;
+
+  return (i >= 0 && !isa_tables.relocations[i].is_got
+	  && !isa_tables.relocations[i].is_thread
+	  && isa_tables.fixups[fixup].elf_type > 0);
+}
+
+/* Is WORD that of instruction I?  */
+
+static bool
+is_instruction (uint64_t word, unsigned i)
+{
+  return ((word & isa_tables.instructions[i].mask)
+	  == isa_tables.instructions[i].match);
+}
+
+/* If the step in MADE makes the upper part of an address, let the linker know that
+   it may not be needed.  */
+
+static bool
+emit_upper (const struct made *made)
+{
+  const expressionS *e = &made->fixes[0].expression;
+  char *where;
+
+  if (!may_shrink || made->nfixes != 1 || e->X_op != O_symbol
+      || !is_of_address (made->fixes[0].fixup))
+    return false;
+  for (unsigned i = 0; i < isa_tables.nupper_parts; i++)
+    if (is_instruction (made->word, isa_tables.upper_parts[i]))
+      {
+	dwarf2_emit_insn (0);
+	frag_grow (ISA_INSN_BYTES);
+	where = frag_more (0);
+	md_number_to_chars (where, made->word, ISA_INSN_BYTES);
+	end_shrinking_frag (ISA_INSN_BYTES,
+			    JUMP_SUBTYPE (-1, made->fixes[0].fixup, UPPER),
+			    e->X_add_symbol, e->X_add_number, where);
+	return true;
+      }
+  return false;
+}
+
+/* Does the step in MADE add the lower part to a register, for which the linker may
+   take another one?  */
+
+static bool
+is_lower (const struct made *made)
+{
+  if (!may_shrink || made->nfixes != 1 || !is_of_address (made->fixes[0].fixup))
+    return false;
+  for (unsigned i = 0; i < isa_tables.nlower_parts; i++)
+    if (is_instruction (made->word, isa_tables.lower_parts[i].instruction))
+      return true;
+  return false;
+}
+
 static void put_nops (char *, unsigned);
 
 /* An alignment to 1 << POWER in code: as many instructions that do nothing as it
@@ -1219,7 +1282,7 @@ emit (const struct isa_form *form, struct made *made, symbolS **labels)
 	continue;
       if (form->short_form >= 0)
 	as_bad (_("these operands do not fit a short instruction"));
-      else if (emit_branch (&made[s]))
+      else if (emit_branch (&made[s]) || emit_upper (&made[s]))
 	continue;
       where = frag_more (insn->bytes);
       md_number_to_chars (where, made[s].word, insn->bytes);
@@ -1250,6 +1313,10 @@ emit (const struct isa_form *form, struct made *made, symbolS **labels)
 	      && fix->fx_addsy != NULL)
 	    S_SET_THREAD_LOCAL (fix->fx_addsy);
 	}
+      if (is_lower (&made[s]))
+	fix_new (frag_now, where - frag_now->fr_literal, 0,
+		 section_symbol (absolute_section), 0, false,
+		 kind_code (ISA_DATA_SHORTER, 0))->fx_no_overflow = 1;
       dwarf2_emit_insn (insn->bytes);
     }
 }
@@ -1384,6 +1451,7 @@ jump_size (const fragS *frag)
   switch (JUMP_SIZE (frag->fr_subtype))
     {
     case CALL:
+    case UPPER:
     case ALIGNMENT:
       return frag->fr_var;
     case SHORT:
@@ -1500,12 +1568,14 @@ convert_shrinking_frag (fragS *frag)
   long where = frag->fr_opcode - frag->fr_literal;
   int size = frag->fr_var;
 
-  if (JUMP_SIZE (frag->fr_subtype) == CALL)
+  if (JUMP_SIZE (frag->fr_subtype) != ALIGNMENT)
     {
+      unsigned n = JUMP_FIXUP (frag->fr_subtype);
+
+      if (JUMP_SIZE (frag->fr_subtype) == CALL)
+	n += isa_tables.nfixups + isa_tables.ndata_relocations;
       relocate_frag (frag, where, size, frag->fr_symbol, frag->fr_offset,
-		     (BFD_RELOC_UNUSED + 1 + isa_tables.nfixups
-		      + isa_tables.ndata_relocations
-		      + JUMP_FIXUP (frag->fr_subtype)));
+		     BFD_RELOC_UNUSED + 1 + n);
       relocate_frag (frag, where, 0, section_symbol (absolute_section), 0,
 		     kind_code (ISA_DATA_SHORTER, 0));
     }
