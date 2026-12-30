@@ -1293,7 +1293,7 @@ isa_is_near (bfd *abfd, struct bfd_link_info *info, const struct isa_use *use,
 {
   bfd_vma pointer, value, first, last;
   bfd_signed_vma reach, margin = 0;
-  asection *near, *sec;
+  asection *near = NULL, *sec;
   Elf_Internal_Rela symbol = *rel;
 
   symbol.r_addend = 0;
