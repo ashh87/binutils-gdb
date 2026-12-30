@@ -1291,7 +1291,7 @@ static bool
 isa_is_near (bfd *abfd, struct bfd_link_info *info, const struct isa_use *use,
 	     Elf_Internal_Rela *rel, Elf_Internal_Sym *local_syms)
 {
-  bfd_vma pointer, value, first, last;
+  bfd_vma pointer = 0, value, first, last;
   bfd_signed_vma reach, margin = 0;
   asection *near = NULL, *sec;
   Elf_Internal_Rela symbol = *rel;
